@@ -49,8 +49,6 @@ jobs:
           workspaces: "host -> ../third_party/ALVR/target"
 
       - name: Build and package
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}\ndk\29.0.14206865
         run: python -I tools/package.py
 
       # Signed with a throwaway key made for this run: fine for testing, but it won't install

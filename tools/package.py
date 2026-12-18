@@ -28,7 +28,11 @@ def pick(kind, preferred):
 
 BT = pick('build-tools', '36.1.0')
 JAR = os.path.join(SDK, 'platforms', 'android-35', 'android.jar')
-NDK_DIR = os.environ.get('ANDROID_NDK_HOME') or pick('ndk', '29.0.14206865')
+# The pinned NDK if the SDK has it (CI images preset ANDROID_NDK_HOME to another version),
+# else ANDROID_NDK_HOME, else the newest in the SDK.
+NDK_DIR = os.path.join(SDK, 'ndk', '29.0.14206865')
+if not os.path.isdir(NDK_DIR):
+    NDK_DIR = os.environ.get('ANDROID_NDK_HOME') or pick('ndk', '29.0.14206865')
 TARGET = os.path.join(ROOT, 'third_party', 'ALVR', 'target')
 KS = os.path.join(ROOT, 'tools', 'astravr.keystore')
 KS_PASS = 'astravr'

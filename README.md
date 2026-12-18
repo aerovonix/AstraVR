@@ -69,8 +69,10 @@ Logs: `adb logcat -s AstraVR`.
 
 ## Build
 
-Needs Rust (target `aarch64-linux-android`), `cargo-ndk`, the Android SDK (build-tools
-36.1.0, platform 35) and NDK 29, in `%LOCALAPPDATA%\Android\Sdk`.
+Windows, with Rust (target `aarch64-linux-android`), `cargo-ndk`, a JDK (11 or newer), the
+Android SDK (build-tools 36.1.0, platform 35) and NDK 29. The SDK is found through
+`ANDROID_HOME`, else `%LOCALAPPDATA%\Android\Sdk`; newer build-tools and NDK versions are
+used if those exact ones are missing.
 
 ```powershell
 git submodule update --init --recursive
@@ -123,6 +125,11 @@ stream to TCP, because the emulator's NAT drops ALVR's UDP.
 - A dock for recent apps, the library and open windows; UI motion and smoother window dragging
 - Running Quest VR apps in this environment without modifying them
 - OpenXR runtime on the device
+
+## Contributing
+
+`main` is stable and `dev` is where work lands; changes go through `feat/` and `fix/`
+branches and pull requests into `dev`. See `CONTRIBUTING.md`.
 
 ## Credits
 
