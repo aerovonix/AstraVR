@@ -16,9 +16,10 @@ Pull requests into `dev` are squash-merged: one commit per change, titled for wh
 
 ## Building
 
-See the README's Build section. CI (`.github/workflows/build.yml`) builds every pull request
-and push to `main` and `dev` and keeps the APK as a run artifact. That APK is signed with a
-throwaway key, so uninstall a locally built copy before installing it.
+Build locally (see the README's Build section) and test on a device before opening a pull
+request. `.github/workflows/build.yml` builds from a clean machine when started by hand from
+the Actions tab; its APK is signed with a throwaway key, so uninstall a locally built copy
+before installing it.
 
 ## ALVR
 

@@ -99,7 +99,7 @@ pub fn load_overrides(dir: Option<&Path>) {
 /// config files. They change the stream's shape, so they apply on the next connection.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct StreamPrefs {
-    /// Multiple of the headset's recommended per-eye resolution (0.5 to 1.5).
+    /// Multiple of the headset's recommended per-eye resolution (0.5 to 2.0).
     pub scale: f32,
     pub codec: Codec,
     pub bitrate_mbps: u32,
@@ -129,6 +129,14 @@ impl Codec {
             Codec::Av1 => "AV1",
         }
     }
+    /// The MediaCodec type the encoder is created for.
+    pub fn mime(self) -> &'static str {
+        match self {
+            Codec::H264 => "video/avc",
+            Codec::Hevc => "video/hevc",
+            Codec::Av1 => "video/av01",
+        }
+    }
     fn alvr(self) -> &'static str {
         match self {
             Codec::H264 => "H264",
@@ -143,9 +151,9 @@ impl Codec {
 
 impl Default for StreamPrefs {
     fn default() -> Self {
-        // H.264 decodes everywhere; 80% of the headset's own resolution keeps older
-        // decoders (e.g. a Quest 1 at 90 Hz) inside their pixel budget.
-        Self { scale: 0.8, codec: Codec::H264, bitrate_mbps: 50, fps: 90.0, tcp: true, stream_port: 9944, auto_trust: false }
+        // The headset's own recommended resolution, in H.264 (every headset decodes it); the
+        // Stream page raises or lowers it to suit the headset and the network.
+        Self { scale: 1.0, codec: Codec::H264, bitrate_mbps: 100, fps: 90.0, tcp: true, stream_port: 9944, auto_trust: false }
     }
 }
 
@@ -164,9 +172,9 @@ pub fn load_prefs(dir: Option<&Path>) -> StreamPrefs {
         None => d.codec,
     });
     StreamPrefs {
-        scale: v["scale"].as_f64().map_or(d.scale, |x| x as f32).clamp(0.5, 1.5),
+        scale: v["scale"].as_f64().map_or(d.scale, |x| x as f32).clamp(0.5, 2.0),
         codec,
-        bitrate_mbps: v["bitrate_mbps"].as_u64().map_or(d.bitrate_mbps, |x| x as u32).clamp(5, 300),
+        bitrate_mbps: v["bitrate_mbps"].as_u64().map_or(d.bitrate_mbps, |x| x as u32).clamp(5, 500),
         fps: v["fps"].as_f64().map_or(d.fps, |x| x as f32),
         tcp: v["tcp"].as_bool().unwrap_or(d.tcp),
         stream_port: v["stream_port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p >= 1024).unwrap_or(d.stream_port),

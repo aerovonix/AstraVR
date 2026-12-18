@@ -103,7 +103,16 @@ public final class Helper {
         }
         log("running as uid " + Process.myUid() + "; waiting for AstraVR");
         Server server = new Server();
+        // Started from an APK that a reinstall has since removed: step aside, so AstraVR (via
+        // Shizuku) or tools/wm-helper.ps1 can start the new build's helper.
+        String apk = System.getProperty("java.class.path", "");
         while (true) {
+            if (!apk.isEmpty() && !new File(apk).exists()) {
+                log("AstraVR was reinstalled; exiting");
+                closeAll();
+                Audio.stop();
+                System.exit(0);
+            }
             IBinder tok = clientToken;
             if (tok == null || !tok.isBinderAlive()) {
                 if (tok != null) {

@@ -1,11 +1,8 @@
 name: Build APK
 
+# Builds are done locally (tools/package.py); this runs only when started by hand from the
+# Actions tab, to check that a clean machine can build the repo.
 on:
-  push:
-    branches: [main, dev]
-    tags: ["v*"]
-  pull_request:
-    branches: [main, dev]
   workflow_dispatch:
 
 concurrency:

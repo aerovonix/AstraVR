@@ -111,6 +111,9 @@ fn android_main(app: AndroidApp) {
     let mut status = launcher::Status::default();
     let mut battery_polled: Option<Instant> = None;
     let mut headsets_polled: Option<Instant> = None;
+    // The window helper: when it went missing, and when Shizuku was last asked to start it.
+    let mut helper_missing: Option<Instant> = None;
+    let mut helper_asked: Option<Instant> = None;
     let mut was_panel_visible = false;
     let mut saved_settings = launcher::Settings::default();
     let mut settings_checked = Instant::now();
@@ -235,6 +238,10 @@ fn android_main(app: AndroidApp) {
             }
             status.gpu = g.renderer.clone();
             status.device_model = android::device_model(&app);
+            for (i, c) in session::Codec::ALL.iter().enumerate() {
+                status.enc_max_mbps[i] = android::encoder_max_bitrate(&app, c.mime()) / 1_000_000;
+            }
+            info!("encoders: top bitrate H.264 {} / HEVC {} / AV1 {} Mbps (0 = none)", status.enc_max_mbps[0], status.enc_max_mbps[1], status.enc_max_mbps[2]);
             let settings = launcher::Settings::load(external.as_deref());
             saved_settings = settings.clone();
             launcher = Some(launcher::Launcher::new(Arc::clone(&apps), g.thumb, prefs, settings));
@@ -255,8 +262,41 @@ fn android_main(app: AndroidApp) {
         // Headset list and the connected headset's capabilities, for the launcher.
         if headsets_polled.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
             status.headsets = session::headsets();
-            status.headset = session::connected_headset();
+            let headset = session::connected_headset();
+            // What the encoders can deliver for this headset, worked out when it changes.
+            let key = |h: &Option<alvr_server_core::HeadsetInfo>| h.as_ref().map(|h| (h.default_view_resolution, h.refresh_rates.iter().map(|r| r.to_bits()).collect::<Vec<_>>()));
+            if key(&headset) != key(&status.headset) {
+                status.enc_max_scale.clear();
+                if let Some(h) = headset.as_ref().filter(|h| h.default_view_resolution.0 > 0) {
+                    for (i, c) in session::Codec::ALL.iter().enumerate() {
+                        for &hz in &h.refresh_rates {
+                            let s = android::encoder_max_scale(&app, c.mime(), h.default_view_resolution, hz);
+                            status.enc_max_scale.push((i, hz, s));
+                        }
+                    }
+                    info!("encoder limits for {:?}: {:?}", h.default_view_resolution, status.enc_max_scale);
+                }
+            }
+            status.headset = headset;
             headsets_polled = Some(Instant::now());
+            // Missing for 4 s (it reconnects within 2 s if it's running): ask Shizuku to start
+            // it, at most every 20 s.
+            if wins.as_mut().is_some_and(|w| w.ready()) {
+                helper_missing = None;
+                status.helper_note.clear();
+            } else if wins.is_some() {
+                let since = *helper_missing.get_or_insert_with(Instant::now);
+                if since.elapsed() > Duration::from_secs(4) && helper_asked.is_none_or(|t| t.elapsed() > Duration::from_secs(20)) {
+                    info!("window helper not connected; asking Shizuku to start it");
+                    android::start_helper(&app);
+                    helper_asked = Some(Instant::now());
+                }
+                let note = android::helper_state(&app);
+                if note != status.helper_note {
+                    info!("window helper: {}", if note.is_empty() { "(no news)" } else { &note });
+                    status.helper_note = note;
+                }
+            }
         }
         if battery_polled.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
             status.tablet_battery = android::tablet_battery(&app);
@@ -642,7 +682,7 @@ fn android_main(app: AndroidApp) {
             if tick && ui_l.settings.haptics {
                 core.send_haptics(alvr_packets::Haptics {
                     device_id: if active_hand == 0 { *HAND_LEFT_ID } else { *HAND_RIGHT_ID },
-                    // Quest 1 Touch barely registers pulses under ~20 ms or below ~0.5.
+                    // Short or weak pulses barely register on older Touch controllers.
                     duration: Duration::from_millis(28),
                     frequency: 0.0,
                     amplitude: 0.75,

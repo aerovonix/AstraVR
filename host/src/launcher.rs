@@ -107,6 +107,13 @@ pub struct Status {
     pub headset: Option<alvr_server_core::HeadsetInfo>,
     /// This device, e.g. "Samsung SM-X910".
     pub device_model: String,
+    /// Why the window helper isn't running, from the Shizuku starter ("" if unknown).
+    pub helper_note: String,
+    /// This device's encoders, in `Codec::ALL` order: top bitrate in Mbps (0: none).
+    pub enc_max_mbps: [u32; 3],
+    /// For the connected headset: the largest resolution scale each encoder can deliver at
+    /// each refresh rate the headset offers, as (codec index, Hz, scale).
+    pub enc_max_scale: Vec<(usize, f32, f32)>,
 }
 
 #[derive(Clone)]
@@ -256,6 +263,7 @@ pub struct Launcher {
     pub hovering_clickable: bool,
     pub settings: Settings,
     wm_ready: bool,
+    helper_note: String,
     keypad: Option<Keypad>,
     /// Sounds for outcomes the main loop can't see (a typed address was wrong...).
     sounds: Vec<crate::audio::Sfx>,
@@ -302,6 +310,7 @@ impl Launcher {
             toast: None,
             hovering_clickable: false,
             wm_ready: false,
+            helper_note: String::new(),
             keypad: None,
             sounds: Vec::new(),
             settings,
@@ -442,6 +451,9 @@ impl Launcher {
         raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(PPP);
 
         self.wm_ready = status.wm_ready;
+        if self.helper_note != status.helper_note {
+            self.helper_note = status.helper_note.clone();
+        }
         let ctx = self.ctx.clone();
         let full = ctx.run_ui(raw, |ui| self.draw(ui, status));
         self.hovering_clickable = full.platform_output.cursor_icon == egui::CursorIcon::PointingHand;
@@ -656,7 +668,7 @@ impl Launcher {
             };
             line(y, "Display", if st.connected { format!("{:.0} Hz · {}×{}", st.hz, st.eye_size.0, st.eye_size.1) } else { "—".into() });
             y += 28.0;
-            line(y, "Frame time", if st.connected { format!("{:.1} ms of {:.1}", st.frame_ms, 1000.0 / st.hz.max(1.0)) } else { "—".into() });
+            line(y, "Render time", if st.connected { format!("{:.1} of {:.1} ms", st.frame_ms, 1000.0 / st.hz.max(1.0)) } else { "—".into() });
             y += 28.0;
             line(y, "Battery", pct(st.headset_battery));
             let graph = Rect::from_min_max(pos2(r.min.x, r.max.y - 36.0), r.max);
@@ -859,6 +871,8 @@ impl Launcher {
         }
         let (dot, note) = if self.wm_ready {
             (GREEN, "Apps open in VR windows")
+        } else if !self.helper_note.is_empty() {
+            (AMBER, self.helper_note.as_str())
         } else {
             (AMBER, "Window helper not running · apps open on the tablet")
         };
@@ -1016,7 +1030,7 @@ impl Launcher {
         let right = Rect::from_min_max(pos2(left.max.x + 16.0, r.min.y), r.max);
         let stats = [
             ("Frame rate", format!("{:.0}", st.fps), format!("of {:.0} Hz", st.hz), if st.fps >= st.hz * 0.97 { GREEN } else { AMBER }),
-            ("Frame time", format!("{:.1}", st.frame_ms), format!("ms of {budget:.1}"), if st.frame_ms < budget * 0.7 { GREEN } else { AMBER }),
+            ("Render time", format!("{:.1}", st.frame_ms), format!("ms of {budget:.1} available"), if st.frame_ms < budget * 0.7 { GREEN } else { AMBER }),
             ("Bitrate", format!("{:.0}", st.bitrate_mbps), "Mbps".to_string(), SKY),
         ];
         let w = (left.width() - 24.0) / 3.0;
@@ -1034,12 +1048,12 @@ impl Launcher {
         card(ui, graph, |ui| {
             let p = ui.painter();
             let r = ui.max_rect();
-            p.text(r.min, Align2::LEFT_TOP, "Render + encode submit, last 5 s", FontId::proportional(15.0), DIM);
+            p.text(r.min, Align2::LEFT_TOP, "This device's render + encode time, last 5 s", FontId::proportional(15.0), DIM);
             let g = Rect::from_min_max(pos2(r.min.x, r.min.y + 30.0), pos2(r.max.x, r.max.y - 64.0));
             let top = budget * 1.25;
             let by = g.max.y - g.height() * (budget / top);
             p.line_segment([pos2(g.min.x, by), pos2(g.max.x, by)], Stroke::new(1.0, AMBER.gamma_multiply(0.6)));
-            p.text(pos2(g.max.x, by - 4.0), Align2::RIGHT_BOTTOM, format!("{budget:.1} ms budget"), FontId::proportional(13.0), AMBER);
+            p.text(pos2(g.max.x, by - 4.0), Align2::RIGHT_BOTTOM, format!("{budget:.1} ms available per frame"), FontId::proportional(13.0), AMBER);
             sparkline(p, g, &st.frame_hist, top, SKY);
             let rows = [
                 ("Stream", format!("{} × {} per eye · {:.0} Hz", st.eye_size.0, st.eye_size.1, st.hz)),
@@ -1080,19 +1094,40 @@ impl Launcher {
             };
             let caps = st.headset.as_ref();
             let pd = &mut self.pending;
+            // What this device's encoder can deliver for the chosen codec (and, with a
+            // headset connected, at the chosen refresh rate).
+            let ci = Codec::ALL.iter().position(|c| *c == pd.codec).unwrap_or(0);
+            let max_mbps = match st.enc_max_mbps[ci] {
+                0 => 500,
+                m => m.min(500),
+            };
+            let max_scale = st
+                .enc_max_scale
+                .iter()
+                .filter(|(i, hz, _)| *i == ci && (hz - pd.fps).abs() < 0.5)
+                .map(|e| e.2)
+                .next()
+                .filter(|s| *s >= 0.5)
+                .unwrap_or(2.0);
+            pd.scale = pd.scale.min(max_scale);
+            pd.bitrate_mbps = pd.bitrate_mbps.min(max_mbps);
 
             // Resolution: a share of what the headset recommends per eye.
             let mut y = r.min.y + 40.0;
             let pct_label = match caps.map(|h| h.default_view_resolution).filter(|d| d.0 > 0) {
                 Some((w, h)) => {
-                    let a = |v: u32| ((v as f32 * pd.scale / 32.0).ceil() * 32.0) as u32;
-                    format!("{:.0}% · {} × {}", pd.scale * 100.0, a(w), a(h))
+                    // ALVR rounds each eye down to a multiple of 32.
+                    let a = |v: u32| ((v as f32 * pd.scale / 32.0).floor() * 32.0) as u32;
+                    format!("{:.0}% · {}×{}", pd.scale * 100.0, a(w), a(h))
                 }
                 None => format!("{:.0}%", pd.scale * 100.0),
             };
-            label(y, "Resolution per eye", &pct_label);
-            if let Some(v) = slider(ui, Rect::from_min_size(pos2(r.min.x, y + 22.0), vec2(r.width(), 26.0)), (pd.scale - 0.5) / 1.0) {
-                pd.scale = 0.5 + (v * 20.0).round() / 20.0;
+            let limit = if max_scale < 2.0 { format!("{pct_label} · max {:.0}%", max_scale * 100.0) } else { pct_label };
+            label(y, "Resolution", &limit);
+            // 50% of what the headset recommends, up to 200% or the encoder's limit.
+            let span = (max_scale - 0.5).max(0.05);
+            if let Some(v) = slider(ui, Rect::from_min_size(pos2(r.min.x, y + 22.0), vec2(r.width(), 26.0)), (pd.scale - 0.5) / span) {
+                pd.scale = (0.5 + (v * span * 20.0).round() / 20.0).min(max_scale);
             }
 
             // Refresh rate: what the headset offers, or common rates before one has connected.
@@ -1107,16 +1142,29 @@ impl Launcher {
 
             y += 70.0;
             let av1 = caps.is_none_or(|h| h.av1);
-            label(y, "Codec", if av1 { "" } else { "headset can't decode AV1" });
-            let items: Vec<_> = Codec::ALL.iter().map(|c| (c.label().to_string(), pd.codec == *c, *c != Codec::Av1 || av1)).collect();
+            let encodes = |c: Codec| st.enc_max_mbps.iter().all(|m| *m == 0) || st.enc_max_mbps[Codec::ALL.iter().position(|x| *x == c).unwrap_or(0)] > 0;
+            let note = if !encodes(Codec::Av1) {
+                "this device can't encode AV1"
+            } else if !av1 {
+                "headset can't decode AV1"
+            } else {
+                ""
+            };
+            label(y, "Codec", note);
+            let items: Vec<_> = Codec::ALL.iter().map(|c| (c.label().to_string(), pd.codec == *c, encodes(*c) && (*c != Codec::Av1 || av1))).collect();
             if let Some(i) = pills(ui, y + 22.0, "codec", &items) {
                 pd.codec = Codec::ALL[i];
             }
 
             y += 70.0;
-            label(y, "Bitrate", &format!("{} Mbps", pd.bitrate_mbps));
-            if let Some(v) = slider(ui, Rect::from_min_size(pos2(r.min.x, y + 22.0), vec2(r.width(), 26.0)), (pd.bitrate_mbps as f32 - 10.0) / 190.0) {
-                pd.bitrate_mbps = 10 + ((v * 190.0) / 5.0).round() as u32 * 5;
+            label(y, "Bitrate", &format!("{} Mbps · max {max_mbps}", pd.bitrate_mbps));
+            // 10 Mbps to the encoder's top on a square-law track, so the low end isn't cramped.
+            let span = (max_mbps as f32 - 10.0).max(5.0);
+            let t = ((pd.bitrate_mbps as f32 - 10.0) / span).max(0.0).sqrt();
+            if let Some(v) = slider(ui, Rect::from_min_size(pos2(r.min.x, y + 22.0), vec2(r.width(), 26.0)), t) {
+                let raw = (10.0 + span * v * v).min(max_mbps as f32);
+                let step = if raw < 100.0 { 5.0 } else { 10.0 };
+                pd.bitrate_mbps = (((raw / step).round() * step) as u32).min(max_mbps);
             }
 
             y += 66.0;
@@ -1352,7 +1400,7 @@ impl Launcher {
         if self.wm_ready {
             self.toast(format!("Opening {} in VR", a.label));
         } else {
-            self.toast(format!("Opening {} on the tablet · start the window helper for VR windows", a.label));
+            self.toast(format!("Opening {} on the tablet · {}", a.label, if self.helper_note.is_empty() { "start the window helper for VR windows" } else { &self.helper_note }));
         }
         self.commands.push(Command::LaunchApp { package: a.package.clone(), activity: a.activity.clone(), label: a.label.clone() });
     }

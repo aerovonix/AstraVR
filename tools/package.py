@@ -69,8 +69,11 @@ MANIFEST = '''<?xml version="1.0" encoding="utf-8"?>
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <!-- Shizuku: starting the window helper without a computer. -->
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
     <!-- Package visibility (Android 11+): launchable apps and Cardboard/Daydream apps. -->
     <queries>
+        <package android:name="moe.shizuku.privileged.api" />
         <intent><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent>
         <intent><action android:name="android.intent.action.MAIN" /><category android:name="com.google.intent.category.CARDBOARD" /></intent>
         <intent><action android:name="android.intent.action.MAIN" /><category android:name="com.google.intent.category.DAYDREAM" /></intent>
@@ -95,6 +98,11 @@ MANIFEST = '''<?xml version="1.0" encoding="utf-8"?>
         <!-- The window helper (adb shell user) connects here; WmProvider only accepts the shell uid. -->
         <provider android:name="dev.astravr.host.WmProvider" android:authorities="dev.astravr.host.wm"
             android:exported="true" />
+        <!-- Shizuku hands its binder to AstraVR through this provider. -->
+        <provider android:name="rikka.shizuku.ShizukuProvider" android:authorities="dev.astravr.host.shizuku"
+            android:multiprocess="false" android:enabled="true" android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+        <meta-data android:name="moe.shizuku.client.V3_SUPPORT" android:value="true" />
     </application>
 </manifest>
 '''
@@ -115,6 +123,41 @@ def ensure_keystore():
     run('keytool', '-genkeypair', '-keystore', KS, '-storepass', KS_PASS, '-keypass', KS_PASS,
         '-alias', 'astravr', '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000',
         '-dname', 'CN=AstraVR')
+
+
+# Shizuku client library (Apache-2.0): lets AstraVR start the window helper without a
+# computer. Fetched from Maven Central on first build and checked against these hashes.
+SHIZUKU_DIR = os.path.join(ROOT, 'third_party', 'shizuku')
+SHIZUKU = {
+    'api': '4def9bde498ef8626614c2fc5db9af4749c86f16f6c33e3f5658d35e70bab59b',
+    'provider': 'b0f18cd9812464ec171c53cac93a819fe411718a3965c311f01eb4de265381b3',
+    'aidl': '33fe7191cdd69fcb66d649264f3b0c47acb2f3d6343afc05b98dbbff6f221963',
+    'shared': '4659642c9339be0a26e9c65bb8648f7ad6d8f4a465f557993ccbc78802381635',
+}
+SHIZUKU_VERSION = '13.1.5'
+
+
+def shizuku_jars(work):
+    """The Shizuku AARs' classes.jar files, fetching and verifying the AARs if needed."""
+    import hashlib, urllib.request
+    os.makedirs(SHIZUKU_DIR, exist_ok=True)
+    jars = []
+    for name, sha in SHIZUKU.items():
+        aar = os.path.join(SHIZUKU_DIR, f'{name}-{SHIZUKU_VERSION}.aar')
+        if not os.path.exists(aar):
+            url = f'https://repo1.maven.org/maven2/dev/rikka/shizuku/{name}/{SHIZUKU_VERSION}/{name}-{SHIZUKU_VERSION}.aar'
+            print('fetching', url)
+            data = urllib.request.urlopen(url, timeout=60).read()
+            if hashlib.sha256(data).hexdigest() != sha:
+                raise SystemExit(f'{url}: checksum mismatch')
+            open(aar, 'wb').write(data)
+        elif hashlib.sha256(open(aar, 'rb').read()).hexdigest() != sha:
+            raise SystemExit(f'{aar}: checksum mismatch (delete it to fetch again)')
+        jar = os.path.join(work, f'shizuku-{name}.jar')
+        with zipfile.ZipFile(aar) as z:
+            open(jar, 'wb').write(z.read('classes.jar'))
+        jars.append(jar)
+    return jars
 
 
 def cargo_version():
@@ -149,9 +192,11 @@ def package():
         os.makedirs(classes)
         os.makedirs(dex_dir)
         java_src = [os.path.join(dp, f) for dp, _, fs in os.walk(os.path.join(ROOT, 'host', 'java')) for f in fs if f.endswith('.java')]
-        run(shutil.which('javac') or 'javac', '-source', '11', '-target', '11', '-Xlint:-options', '-cp', JAR, '-d', classes, *java_src)
+        libs = shizuku_jars(work)
+        run(shutil.which('javac') or 'javac', '-source', '11', '-target', '11', '-Xlint:-options',
+            '-cp', os.pathsep.join([JAR, *libs]), '-d', classes, *java_src)
         class_files = [os.path.join(dp, f) for dp, _, fs in os.walk(classes) for f in fs if f.endswith('.class')]
-        run(os.path.join(BT, 'd8.bat'), '--lib', JAR, '--min-api', '31', '--output', dex_dir, *class_files)
+        run(os.path.join(BT, 'd8.bat'), '--lib', JAR, '--min-api', '31', '--output', dex_dir, *class_files, *libs)
 
         # Native library, stripped (the unstripped one stays in target/ for symbolication)
         strip = os.path.join(NDK_DIR, 'toolchains', 'llvm', 'prebuilt', 'windows-x86_64', 'bin', 'llvm-strip.exe')

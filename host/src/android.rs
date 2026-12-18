@@ -356,3 +356,89 @@ fn settings_device_name(app: &AndroidApp) -> Option<String> {
         }
     }
 }
+
+/// Loads one of AstraVR's own Java classes (the app class loader, not the system one).
+fn app_class<'a>(env: &mut JNIEnv<'a>, act: &JObject, name: &str) -> jni::errors::Result<jni::objects::JClass<'a>> {
+    let loader = env.call_method(act, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])?.l()?;
+    let name = env.new_string(name)?;
+    Ok(env.call_method(&loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;", &[(&name).into()])?.l()?.into())
+}
+
+/// Asks Shizuku to start the window helper (see HelperStarter.java). Safe to repeat.
+pub fn start_helper(app: &AndroidApp) {
+    let r = (|| -> jni::errors::Result<()> {
+        let vm = vm(app)?;
+        let mut env = vm.attach_current_thread()?;
+        let act = activity(app);
+        let r = env.with_local_frame(8, |env| -> jni::errors::Result<()> {
+            let cls = app_class(env, &act, "dev.astravr.host.HelperStarter")?;
+            env.call_static_method(&cls, "start", "(Landroid/content/Context;)V", &[(&act).into()])?;
+            Ok(())
+        });
+        if r.is_err() {
+            env.exception_describe().ok();
+            env.exception_clear().ok();
+        }
+        r
+    })();
+    if let Err(e) = r {
+        log::warn!("window helper via Shizuku: {e}");
+    }
+}
+
+/// What HelperStarter says is in the way of VR windows ("" when nothing is known).
+pub fn helper_state(app: &AndroidApp) -> String {
+    (|| -> jni::errors::Result<String> {
+        let vm = vm(app)?;
+        let mut env = vm.attach_current_thread()?;
+        let act = activity(app);
+        let r = env.with_local_frame(8, |env| -> jni::errors::Result<String> {
+            let cls = app_class(env, &act, "dev.astravr.host.HelperStarter")?;
+            let s = env.call_static_method(&cls, "state", "()Ljava/lang/String;", &[])?.l()?;
+            Ok(env.get_string(&s.into())?.into())
+        });
+        if r.is_err() {
+            env.exception_describe().ok();
+            env.exception_clear().ok();
+        }
+        r
+    })()
+    .unwrap_or_default()
+}
+
+/// Runs `f` with AstraVR's EncoderCaps class; None if anything throws.
+fn with_encoder_caps<T>(app: &AndroidApp, f: impl FnOnce(&mut JNIEnv, &jni::objects::JClass) -> jni::errors::Result<T>) -> Option<T> {
+    let vm = vm(app).ok()?;
+    let mut env = vm.attach_current_thread().ok()?;
+    let act = activity(app);
+    let r = env.with_local_frame(16, |env| -> jni::errors::Result<T> {
+        let cls = app_class(env, &act, "dev.astravr.host.EncoderCaps")?;
+        f(env, &cls)
+    });
+    if r.is_err() {
+        env.exception_describe().ok();
+        env.exception_clear().ok();
+    }
+    r.ok()
+}
+
+/// The top bitrate of this device's encoder for `mime` in bits/s (0: no such encoder).
+pub fn encoder_max_bitrate(app: &AndroidApp, mime: &str) -> u32 {
+    with_encoder_caps(app, |env, cls| {
+        let m = env.new_string(mime)?;
+        Ok(env.call_static_method(cls, "maxBitrate", "(Ljava/lang/String;)I", &[(&m).into()])?.i()?.max(0) as u32)
+    })
+    .unwrap_or(0)
+}
+
+/// The largest resolution scale (0.5 to 2.0, steps of 0.05) the encoder for `mime` can
+/// deliver for two eyes of `eye` pixels at `fps`; 0 if none.
+pub fn encoder_max_scale(app: &AndroidApp, mime: &str, eye: (u32, u32), fps: f32) -> f32 {
+    with_encoder_caps(app, |env, cls| {
+        let m = env.new_string(mime)?;
+        Ok(env
+            .call_static_method(cls, "maxScale", "(Ljava/lang/String;IIF)F", &[(&m).into(), (eye.0 as i32).into(), (eye.1 as i32).into(), fps.into()])?
+            .f()?)
+    })
+    .unwrap_or(0.0)
+}

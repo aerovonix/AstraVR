@@ -17,14 +17,16 @@ environment, and your Android apps as windows around you.
  └───────────────────────────────────────────┘           └───────────────────┘
 ```
 
-Developed on a Snapdragon 8 Elite tablet (Android 16) streaming to a Quest 1. Other
+Developed on a Snapdragon 8 Elite tablet (Android 16) streaming to a Quest 1 and a Quest 2. Other
 devices and headsets should work but are untested; reports are welcome.
 
 ## What it does
 
 - **Streaming**: the headset's resolution and refresh rates come from its handshake. You
-  choose a percentage of its resolution, one of its refresh rates, the codec (AV1 only
-  when the headset can decode it), bitrate, UDP or TCP, and the stream port.
+  choose a percentage of its resolution, one of its refresh rates, the codec, bitrate,
+  UDP or TCP, and the stream port. The ranges come from this device's hardware encoder
+  (its top bitrate, and the largest frame it can encode at the chosen refresh rate), and a
+  codec is offered only when the device can encode it and the headset can decode it.
 - **Headsets**: discovered headsets ask to connect, and you allow or forget them. You can
   also add one by IP address. "Allow new headsets automatically" is off by default.
 - **Android apps in VR**: each app opens on its own virtual display, shown as a window you
@@ -43,13 +45,19 @@ devices and headsets should work but are untested; reports are welcome.
    [ALVR v20.14.1 release](https://github.com/alvr-org/ALVR/releases/tag/v20.14.1)).
    The client and server versions must match.
 2. **Android device**: `adb install AstraVR.apk`, then open **AstraVR**.
-3. **Window helper** (for Android apps in VR): with the device on adb, run
-   ```powershell
-   powershell -File tools\wm-helper.ps1
-   ```
-   It runs as the adb shell user, which is what lets it create trusted virtual displays,
-   inject input and capture app audio. It keeps running after adb disconnects, until a
-   reboot. Run it again after updating AstraVR.
+3. **Window helper** (for Android apps in VR). It runs as the adb shell user, which is what
+   lets it create trusted virtual displays, inject input and capture app audio.
+   - **With [Shizuku](https://shizuku.rikka.app)** (no computer): start Shizuku (wireless
+     debugging works) and allow AstraVR when it asks. AstraVR then starts the helper itself
+     whenever it isn't running, including after an update.
+   - **From a computer**, with the device on adb:
+     ```powershell
+     powershell -File tools\wm-helper.ps1
+     ```
+     Run it again after updating AstraVR.
+
+   Either way the helper keeps running until a reboot; the launcher's Apps page says
+   what's missing if it isn't.
 4. Put both on the same network (5 or 6 GHz Wi-Fi) and open ALVR on the headset. It shows
    up under **Headset** on the launcher; press **Allow**. If discovery doesn't reach it,
    use **Add by IP** with the address the ALVR client shows.
@@ -134,6 +142,8 @@ branches and pull requests into `dev`. See `CONTRIBUTING.md`.
 ## Credits
 
 - [ALVR](https://github.com/alvr-org/ALVR) (MIT) provides the streaming protocol and server core.
+- The [Shizuku](https://github.com/RikkaApps/Shizuku-API) client library (Apache-2.0) starts
+  the window helper; `tools/package.py` fetches it from Maven Central and checks its hashes.
 - The theme and interface sounds were played on [Vital](https://vital.audio) from the
   presets in `sounds-src/`.
 - UI by [egui](https://github.com/emilk/egui).
