@@ -1,0 +1,516 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 6f95f24..4627fc0 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1448,7 +1448,7 @@ dependencies = [
+  "bitflags 1.3.2",
+  "core-foundation 0.9.4",
+  "core-graphics-types",
+- "foreign-types 0.5.0",
++ "foreign-types",
+  "libc",
+ ]
+ 
+@@ -2115,15 +2115,6 @@ version = "0.1.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "a0d2fde1f7b3d48b8395d5f2de76c18a528bd6a9cdde438df747bfcba3e05d6f"
+ 
+-[[package]]
+-name = "foreign-types"
+-version = "0.3.2"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "f6f339eb8adc052cd2ca78910fda869aefa38d22d5cb648e6485e4d3fc06f3b1"
+-dependencies = [
+- "foreign-types-shared 0.1.1",
+-]
+-
+ [[package]]
+ name = "foreign-types"
+ version = "0.5.0"
+@@ -2131,7 +2122,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d737d9aa519fb7b749cbc3b962edcf310a8dd1f4b67c91c4f83975dbdd17d965"
+ dependencies = [
+  "foreign-types-macros",
+- "foreign-types-shared 0.3.1",
++ "foreign-types-shared",
+ ]
+ 
+ [[package]]
+@@ -2145,12 +2136,6 @@ dependencies = [
+  "syn 2.0.98",
+ ]
+ 
+-[[package]]
+-name = "foreign-types-shared"
+-version = "0.1.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
+-
+ [[package]]
+ name = "foreign-types-shared"
+ version = "0.3.1"
+@@ -2753,19 +2738,6 @@ dependencies = [
+  "webpki-roots",
+ ]
+ 
+-[[package]]
+-name = "hyper-tls"
+-version = "0.5.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d6183ddfa99b85da61a140bea0efc93fdf56ceaa041b37d553518030827f9905"
+-dependencies = [
+- "bytes",
+- "hyper 0.14.32",
+- "native-tls",
+- "tokio",
+- "tokio-native-tls",
+-]
+-
+ [[package]]
+ name = "hyper-util"
+ version = "0.1.10"
+@@ -3376,7 +3348,7 @@ dependencies = [
+  "bitflags 2.8.0",
+  "block",
+  "core-graphics-types",
+- "foreign-types 0.5.0",
++ "foreign-types",
+  "log",
+  "objc",
+  "paste",
+@@ -3464,23 +3436,6 @@ dependencies = [
+  "getrandom 0.2.15",
+ ]
+ 
+-[[package]]
+-name = "native-tls"
+-version = "0.2.14"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "87de3442987e9dbec73158d5c715e7ad9072fda936bb03d19d7fa10e00520f0e"
+-dependencies = [
+- "libc",
+- "log",
+- "openssl",
+- "openssl-probe",
+- "openssl-sys",
+- "schannel",
+- "security-framework",
+- "security-framework-sys",
+- "tempfile",
+-]
+-
+ [[package]]
+ name = "ndk"
+ version = "0.8.0"
+@@ -4018,50 +3973,6 @@ dependencies = [
+  "pathdiff",
+ ]
+ 
+-[[package]]
+-name = "openssl"
+-version = "0.10.71"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "5e14130c6a98cd258fdcb0fb6d744152343ff729cbfcb28c656a9d12b999fbcd"
+-dependencies = [
+- "bitflags 2.8.0",
+- "cfg-if",
+- "foreign-types 0.3.2",
+- "libc",
+- "once_cell",
+- "openssl-macros",
+- "openssl-sys",
+-]
+-
+-[[package]]
+-name = "openssl-macros"
+-version = "0.1.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a948666b637a0f465e8564c73e89d4dde00d72d4d473cc972f390fc3dcee7d9c"
+-dependencies = [
+- "proc-macro2",
+- "quote",
+- "syn 2.0.98",
+-]
+-
+-[[package]]
+-name = "openssl-probe"
+-version = "0.1.6"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d05e27ee213611ffe7d6348b942e8f942b37114c00cc03cec254295a4a17852e"
+-
+-[[package]]
+-name = "openssl-sys"
+-version = "0.9.106"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8bb61ea9811cc39e3c2069f40b8b8e2e70d8569b361f879786cc7ed48b777cdd"
+-dependencies = [
+- "cc",
+- "libc",
+- "pkg-config",
+- "vcpkg",
+-]
+-
+ [[package]]
+ name = "openxr"
+ version = "0.18.0"
+@@ -4662,23 +4573,19 @@ dependencies = [
+  "http 0.2.12",
+  "http-body 0.4.6",
+  "hyper 0.14.32",
+- "hyper-tls",
+  "ipnet",
+  "js-sys",
+  "log",
+  "mime",
+- "native-tls",
+  "once_cell",
+  "percent-encoding",
+  "pin-project-lite",
+- "rustls-pemfile 1.0.4",
+  "serde",
+  "serde_json",
+  "serde_urlencoded",
+  "sync_wrapper 0.1.2",
+  "system-configuration",
+  "tokio",
+- "tokio-native-tls",
+  "tower-service",
+  "url",
+  "wasm-bindgen",
+@@ -4713,7 +4620,7 @@ dependencies = [
+  "pin-project-lite",
+  "quinn",
+  "rustls",
+- "rustls-pemfile 2.2.0",
++ "rustls-pemfile",
+  "rustls-pki-types",
+  "serde",
+  "serde_json",
+@@ -4851,15 +4758,6 @@ dependencies = [
+  "zeroize",
+ ]
+ 
+-[[package]]
+-name = "rustls-pemfile"
+-version = "1.0.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1c74cae0a4cf6ccbbf5f359f08efdf8ee7e1dc532573bf0db71968cb56b1448c"
+-dependencies = [
+- "base64 0.21.7",
+-]
+-
+ [[package]]
+ name = "rustls-pemfile"
+ version = "2.2.0"
+@@ -4919,15 +4817,6 @@ dependencies = [
+  "winapi-util",
+ ]
+ 
+-[[package]]
+-name = "schannel"
+-version = "0.1.27"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1f29ebaa345f945cec9fbbc532eb307f0fdad8161f281b6369539c8d84876b3d"
+-dependencies = [
+- "windows-sys 0.59.0",
+-]
+-
+ [[package]]
+ name = "scoped-tls"
+ version = "1.0.1"
+@@ -4953,19 +4842,6 @@ dependencies = [
+  "tiny-skia",
+ ]
+ 
+-[[package]]
+-name = "security-framework"
+-version = "2.11.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "897b2245f0b511c87893af39b033e5ca9cce68824c4d7e7630b5a1d339658d02"
+-dependencies = [
+- "bitflags 2.8.0",
+- "core-foundation 0.9.4",
+- "core-foundation-sys",
+- "libc",
+- "security-framework-sys",
+-]
+-
+ [[package]]
+ name = "security-framework-sys"
+ version = "2.14.0"
+@@ -5640,16 +5516,6 @@ dependencies = [
+  "syn 2.0.98",
+ ]
+ 
+-[[package]]
+-name = "tokio-native-tls"
+-version = "0.3.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "bbae76ab933c85776efabc971569dd6119c580d8f5d448769dec1764bf796ef2"
+-dependencies = [
+- "native-tls",
+- "tokio",
+-]
+-
+ [[package]]
+ name = "tokio-rustls"
+ version = "0.26.1"
+@@ -5953,7 +5819,7 @@ dependencies = [
+  "log",
+  "percent-encoding",
+  "rustls",
+- "rustls-pemfile 2.2.0",
++ "rustls-pemfile",
+  "rustls-pki-types",
+  "serde",
+  "serde_json",
+@@ -6022,12 +5888,6 @@ version = "0.1.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+ 
+-[[package]]
+-name = "vcpkg"
+-version = "0.2.15"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+-
+ [[package]]
+ name = "version-compare"
+ version = "0.2.0"
+diff --git a/alvr/adb/src/commands.rs b/alvr/adb/src/commands.rs
+index 394132d..b35291a 100644
+--- a/alvr/adb/src/commands.rs
++++ b/alvr/adb/src/commands.rs
+@@ -20,7 +20,7 @@ use std::os::windows::process::CommandExt;
+ // by specifying a version is 35.0.0
+ const PLATFORM_TOOLS_VERSION: &str = "-latest"; // E.g. "_r35.0.0"
+ 
+-#[cfg(target_os = "linux")]
++#[cfg(any(target_os = "linux", target_os = "android"))]
+ const PLATFORM_TOOLS_OS: &str = "linux";
+ #[cfg(target_os = "macos")]
+ const PLATFORM_TOOLS_OS: &str = "darwin";
+diff --git a/alvr/server_core/Cargo.toml b/alvr/server_core/Cargo.toml
+index 554dcb4..0306683 100644
+--- a/alvr/server_core/Cargo.toml
++++ b/alvr/server_core/Cargo.toml
+@@ -40,7 +40,7 @@ hyper = { version = "0.14", features = [
+ ] }
+ mdns-sd = "0.13"
+ profiling = { version = "1", optional = true }
+-reqwest = "0.11" # not used but webserver does not work without it. todo: investigate
++reqwest = { version = "0.11", default-features = false } # not used but webserver does not work without it. todo: investigate
+ rosc = "0.10"
+ tokio = { version = "1", features = [
+     "rt-multi-thread",
+diff --git a/alvr/server_core/src/connection.rs b/alvr/server_core/src/connection.rs
+index 3144dfe..16c2116 100644
+--- a/alvr/server_core/src/connection.rs
++++ b/alvr/server_core/src/connection.rs
+@@ -577,6 +577,18 @@ fn connection_pipeline(
+     } else {
+         con_bail!("Only streaming clients are supported for now");
+     };
++    *crate::CONNECTED_HEADSET.lock() = Some(crate::HeadsetInfo {
++        hostname: client_hostname.clone(),
++        default_view_resolution: (
++            streaming_caps.default_view_resolution.x,
++            streaming_caps.default_view_resolution.y,
++        ),
++        refresh_rates: streaming_caps.supported_refresh_rates.clone(),
++        foveated_encoding: streaming_caps.supports_foveated_encoding,
++        h264_high_profile: streaming_caps.encoder_high_profile,
++        hevc_10bit: streaming_caps.encoder_10_bits,
++        av1: streaming_caps.encoder_av1,
++    });
+ 
+     dbg_connection!("connection_pipeline: setting up negotiated streaming config");
+ 
+@@ -732,7 +744,7 @@ fn connection_pipeline(
+     let game_audio_sample_rate = if let Switch::Enabled(game_audio_config) =
+         &initial_settings.audio.game_audio
+     {
+-        #[cfg(not(target_os = "linux"))]
++        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+         {
+             let game_audio_device =
+                 alvr_audio::AudioDevice::new_output(game_audio_config.device.as_ref()).to_con()?;
+@@ -762,7 +774,14 @@ fn connection_pipeline(
+             game_audio_device.input_sample_rate().to_con()?
+         }
+         #[cfg(target_os = "linux")]
+-        44100
++        {
++            44100
++        }
++        // Android hosts push their own mix (see crate::push_game_audio).
++        #[cfg(target_os = "android")]
++        {
++            crate::ANDROID_GAME_AUDIO_RATE
++        }
+     } else {
+         0
+     };
+@@ -899,6 +918,17 @@ fn connection_pipeline(
+ 
+         let client_hostname = client_hostname.clone();
+         thread::spawn(move || {
++            #[cfg(target_os = "android")]
++            {
++                let _ = &config;
++                *crate::GAME_AUDIO_SENDER.lock() = Some(game_audio_sender.clone());
++                while is_streaming(&client_hostname) {
++                    thread::sleep(std::time::Duration::from_millis(100));
++                }
++                *crate::GAME_AUDIO_SENDER.lock() = None;
++                return;
++            }
++            #[cfg_attr(target_os = "android", allow(unreachable_code))]
+             while is_streaming(&client_hostname) {
+                 #[cfg(target_os = "linux")]
+                 if let Err(e) = alvr_audio::linux::record_audio_blocking_pipewire(
+@@ -913,7 +943,7 @@ fn connection_pipeline(
+                     error!("Audio record error: {e:?}");
+                 }
+ 
+-                #[cfg(not(target_os = "linux"))]
++                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                 {
+                     let device = match alvr_audio::AudioDevice::new_output(config.device.as_ref()) {
+                         Ok(data) => data,
+diff --git a/alvr/server_core/src/lib.rs b/alvr/server_core/src/lib.rs
+index a102320..dc514bb 100644
+--- a/alvr/server_core/src/lib.rs
++++ b/alvr/server_core/src/lib.rs
+@@ -161,6 +161,105 @@ pub fn settings() -> Settings {
+     SESSION_MANAGER.read().settings().clone()
+ }
+ 
++// AstraVR: lets a non-OpenVR host read the negotiated stream config (resolution, fps, codec).
++pub fn openvr_config() -> alvr_session::OpenvrConfig {
++    SESSION_MANAGER.read().session().openvr_config.clone()
++}
++
++// AstraVR: lets a host without the desktop dashboard change session values
++// (paths are the same as the dashboard's, e.g. session_settings.video.preferred_fps).
++pub fn set_session_values(values: Vec<alvr_packets::PathValuePair>) -> alvr_common::anyhow::Result<()> {
++    SESSION_MANAGER.write().set_values(values)
++}
++
++// AstraVR: register a headset by IP so the server connects to it without LAN discovery.
++// The hostname is only a label for the client list.
++pub fn add_manual_client(hostname: String, ips: Vec<std::net::IpAddr>) {
++    let mut sm = SESSION_MANAGER.write();
++    sm.update_client_list(
++        hostname.clone(),
++        ClientListAction::AddIfMissing { trusted: true, manual_ips: ips.clone() },
++    );
++    sm.update_client_list(hostname.clone(), ClientListAction::SetManualIps(ips));
++    sm.update_client_list(hostname, ClientListAction::Trust);
++}
++
++/// AstraVR: what the connected headset reported in its handshake.
++#[derive(Clone, Debug, Default)]
++pub struct HeadsetInfo {
++    pub hostname: String,
++    pub default_view_resolution: (u32, u32),
++    pub refresh_rates: Vec<f32>,
++    pub foveated_encoding: bool,
++    pub h264_high_profile: bool,
++    pub hevc_10bit: bool,
++    pub av1: bool,
++}
++
++pub(crate) static CONNECTED_HEADSET: Mutex<Option<HeadsetInfo>> = Mutex::new(None);
++
++/// AstraVR: the headset of the current (or last) stream.
++pub fn connected_headset() -> Option<HeadsetInfo> {
++    CONNECTED_HEADSET.lock().clone()
++}
++
++/// AstraVR: every known headset (hostname, config), sorted by hostname.
++pub fn client_list() -> Vec<(String, alvr_session::ClientConnectionConfig)> {
++    let mut v: Vec<_> = SESSION_MANAGER.read().client_list().iter().map(|(k, c)| (k.clone(), c.clone())).collect();
++    v.sort_by(|a, b| a.0.cmp(&b.0));
++    v
++}
++
++/// AstraVR: trust, rename, set the addresses of, or forget a headset.
++pub fn update_client(hostname: String, action: ClientListAction) {
++    SESSION_MANAGER.write().update_client_list(hostname, action);
++}
++
++// AstraVR: drop every streaming client. Each one's lifecycle check sees the state change and
++// ends the stream; the client then reconnects, and the new handshake picks up any settings
++// changed since (resolution, codec, bitrate, refresh rate).
++/// Game audio sample rate on Android hosts (interleaved stereo i16).
++#[cfg(target_os = "android")]
++pub const ANDROID_GAME_AUDIO_RATE: u32 = 48000;
++
++#[cfg(target_os = "android")]
++pub(crate) static GAME_AUDIO_SENDER: Mutex<Option<StreamSender<()>>> =
++    Mutex::new(None);
++
++/// Sends a chunk of game audio (interleaved stereo i16 at ANDROID_GAME_AUDIO_RATE) to the
++/// streaming client. Returns false when no client is streaming audio.
++#[cfg(target_os = "android")]
++pub fn push_game_audio(samples: &[i16]) -> bool {
++    let mut lock = GAME_AUDIO_SENDER.lock();
++    let Some(sender) = lock.as_mut() else { return false };
++    let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_ne_bytes()).collect();
++    match sender.get_buffer(&()) {
++        Ok(mut buffer) => {
++            buffer.get_range_mut(0, bytes.len()).copy_from_slice(&bytes);
++            sender.send(buffer).is_ok()
++        }
++        Err(_) => false,
++    }
++}
++
++pub fn disconnect_clients() {
++    let mut sm = SESSION_MANAGER.write();
++    let streaming: Vec<String> = sm
++        .client_list()
++        .iter()
++        .filter(|(_, c)| c.connection_state == ConnectionState::Streaming)
++        .map(|(h, _)| h.clone())
++        .collect();
++    for h in streaming {
++        sm.update_client_list(h, ClientListAction::SetConnectionState(ConnectionState::Disconnecting));
++    }
++}
++
++// AstraVR: full session as JSON, for diagnostics.
++pub fn session_json() -> String {
++    serde_json::to_string_pretty(SESSION_MANAGER.read().session()).unwrap_or_default()
++}
++
+ pub fn registered_button_set() -> HashSet<u64> {
+     let session_manager = SESSION_MANAGER.read();
+     if let Switch::Enabled(input_mapping) = &session_manager.settings().headset.controllers {
+@@ -333,13 +432,18 @@ impl ServerCoreContext {
+                 .and_then(|c| c.haptics.as_option().cloned())
+         };
+ 
+-        if let (Some(config), Some(sender)) = (
+-            haptics_config,
+-            &mut *self.connection_context.haptics_sender.lock(),
+-        ) {
+-            sender
+-                .send_header(&haptics::map_haptics(&config, haptics))
+-                .ok();
++        let mut sender_lock = self.connection_context.haptics_sender.lock();
++        match (haptics_config, &mut *sender_lock) {
++            (Some(config), Some(sender)) => {
++                if let Err(e) = sender.send_header(&haptics::map_haptics(&config, haptics)) {
++                    warn!("haptics send failed: {e:?}");
++                }
++            }
++            (config, sender) => warn!(
++                "haptics dropped: config {}, sender {}",
++                config.is_some(),
++                sender.is_some()
++            ),
+         }
+     }
+ 

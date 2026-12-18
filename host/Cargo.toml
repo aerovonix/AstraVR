@@ -1,0 +1,38 @@
+[package]
+name = "astra_host"
+version = "0.1.0"
+edition = "2021"
+description = "AstraVR: an ALVR-compatible VR streamer that runs on an Android tablet"
+license = "MIT"
+
+[lib]
+name = "astra_host"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+alvr_server_core = { path = "../third_party/ALVR/alvr/server_core" }
+alvr_common = { path = "../third_party/ALVR/alvr/common" }
+alvr_session = { path = "../third_party/ALVR/alvr/session" }
+alvr_packets = { path = "../third_party/ALVR/alvr/packets" }
+alvr_filesystem = { path = "../third_party/ALVR/alvr/filesystem" }
+
+android-activity = { version = "0.6", features = ["native-activity"] }
+ndk = { version = "0.9", features = ["media", "api-level-31"] }
+android_logger = "0.14"
+jni = "0.21"
+khronos-egl = { version = "6", features = ["static", "no-pkg-config"] }
+glow = "0.17"
+egui = { version = "0.38", features = ["default_fonts"] }
+egui_glow = "0.38"
+gltf = { version = "1", default-features = false, features = ["utils", "names", "KHR_materials_unlit"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+libc = "0.2"
+log = "0.4"
+serde_json = "1"
+lewton = "0.10"
+
+[profile.release]
+debug = 1
+lto = "thin"
+panic = "unwind"

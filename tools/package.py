@@ -1,0 +1,149 @@
+"""Build and package the AstraVR host APK for the tablet.
+
+usage: python -I tools/package.py [--no-build] [--with-x86_64]
+
+--with-x86_64 also builds an x86_64 library so the APK runs in the Android emulator.
+
+Builds host/ with cargo-ndk (arm64), strips the library, and assembles a
+NativeActivity APK with aapt2 / zipalign / apksigner from the Android SDK.
+Output: out/AstraVR.apk
+"""
+import os, sys, subprocess, shutil, tempfile, zipfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SDK = os.path.expandvars(r'%LOCALAPPDATA%\Android\Sdk')
+BT = os.path.join(SDK, 'build-tools', '36.1.0')
+JAR = os.path.join(SDK, 'platforms', 'android-35', 'android.jar')
+NDK_DIR = os.path.join(SDK, 'ndk', '29.0.14206865')
+TARGET = os.path.join(ROOT, 'third_party', 'ALVR', 'target')
+KS = os.path.join(ROOT, 'tools', 'astravr.keystore')
+KS_PASS = 'astravr'
+OUT = os.path.join(ROOT, 'out')
+ABIS = {'arm64-v8a': 'aarch64-linux-android'}
+if '--with-x86_64' in sys.argv:
+    ABIS['x86_64'] = 'x86_64-linux-android'
+
+
+def short(path):
+    """8.3 short path: the cc crate cannot run compilers from paths with spaces."""
+    import ctypes
+    buf = ctypes.create_unicode_buffer(1024)
+    ctypes.windll.kernel32.GetShortPathNameW(path, buf, 1024)
+    return buf.value or path
+
+
+def run(*a, **kw):
+    r = subprocess.run(a, capture_output=True, text=True, **kw)
+    if r.returncode:
+        print(r.stdout[-4000:], r.stderr[-4000:])
+        raise SystemExit(f'failed: {os.path.basename(a[0])}')
+    return r.stdout
+
+
+MANIFEST = '''<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.astravr.host"
+    android:versionCode="{vc}" android:versionName="{vn}">
+    <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="35" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <!-- Package visibility (Android 11+): launchable apps and Cardboard/Daydream apps. -->
+    <queries>
+        <intent><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent>
+        <intent><action android:name="android.intent.action.MAIN" /><category android:name="com.google.intent.category.CARDBOARD" /></intent>
+        <intent><action android:name="android.intent.action.MAIN" /><category android:name="com.google.intent.category.DAYDREAM" /></intent>
+    </queries>
+    <uses-feature android:glEsVersion="0x00030002" android:required="true" />
+    <application android:label="AstraVR" android:hasCode="true" android:allowBackup="false"
+        android:appCategory="game" android:isGame="true"
+        android:extractNativeLibs="true" android:usesCleartextTraffic="true">
+        <activity android:name="android.app.NativeActivity" android:exported="true"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+            android:screenOrientation="sensorLandscape" android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|uiMode|density|navigation">
+            <meta-data android:name="android.app.lib_name" android:value="astra_host" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <service android:name="dev.astravr.host.StreamService" android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+        <!-- The window helper (adb shell user) connects here; WmProvider only accepts the shell uid. -->
+        <provider android:name="dev.astravr.host.WmProvider" android:authorities="dev.astravr.host.wm"
+            android:exported="true" />
+    </application>
+</manifest>
+'''
+
+
+def build():
+    env = dict(os.environ, ANDROID_NDK_HOME=short(NDK_DIR), CARGO_TARGET_DIR=TARGET, EGL_NO_PKG_CONFIG='1')
+    for abi in ABIS:
+        print(f'cargo ndk build (release, {abi})...')
+        run('cargo', 'ndk', '-t', abi, '--platform', '31', 'build', '--release',
+            cwd=os.path.join(ROOT, 'host'), env=env)
+
+
+def ensure_keystore():
+    if os.path.exists(KS):
+        return
+    print('creating signing key', KS)
+    run('keytool', '-genkeypair', '-keystore', KS, '-storepass', KS_PASS, '-keypass', KS_PASS,
+        '-alias', 'astravr', '-keyalg', 'RSA', '-keysize', '2048', '-validity', '10000',
+        '-dname', 'CN=AstraVR')
+
+
+def package(version_code=1, version_name='0.1.0'):
+    os.makedirs(OUT, exist_ok=True)
+    work = tempfile.mkdtemp(prefix='astravr_pkg_')
+    try:
+        # Assets: scene + audio
+        assets = os.path.join(work, 'assets')
+        shutil.copytree(os.path.join(ROOT, 'assets'), assets)
+        man = os.path.join(work, 'AndroidManifest.xml')
+        open(man, 'w').write(MANIFEST.format(vc=version_code, vn=version_name))
+        raw = os.path.join(work, 'raw.apk')
+        run(os.path.join(BT, 'aapt2.exe'), 'link', '-o', raw, '-I', JAR, '--manifest', man,
+            '-A', assets, '-0', 'png', '-0', 'ogg', '-0', 'bin')
+
+        # Java side (foreground service): javac against android.jar, then d8 to dex.
+        classes = os.path.join(work, 'classes')
+        dex_dir = os.path.join(work, 'dex')
+        os.makedirs(classes)
+        os.makedirs(dex_dir)
+        java_src = [os.path.join(dp, f) for dp, _, fs in os.walk(os.path.join(ROOT, 'host', 'java')) for f in fs if f.endswith('.java')]
+        run(shutil.which('javac') or 'javac', '-source', '11', '-target', '11', '-Xlint:-options', '-cp', JAR, '-d', classes, *java_src)
+        class_files = [os.path.join(dp, f) for dp, _, fs in os.walk(classes) for f in fs if f.endswith('.class')]
+        run(os.path.join(BT, 'd8.bat'), '--lib', JAR, '--min-api', '31', '--output', dex_dir, *class_files)
+
+        # Native library, stripped (the unstripped one stays in target/ for symbolication)
+        strip = os.path.join(NDK_DIR, 'toolchains', 'llvm', 'prebuilt', 'windows-x86_64', 'bin', 'llvm-strip.exe')
+        with zipfile.ZipFile(raw, 'a', zipfile.ZIP_DEFLATED) as z:
+            z.write(os.path.join(dex_dir, 'classes.dex'), 'classes.dex')
+            for abi, triple in ABIS.items():
+                so = os.path.join(TARGET, triple, 'release', 'libastra_host.so')
+                stripped = os.path.join(work, f'libastra_host_{abi}.so')
+                run(strip, '--strip-debug', '-o', stripped, so)
+                z.write(stripped, f'lib/{abi}/libastra_host.so')
+
+        aligned = os.path.join(work, 'aligned.apk')
+        run(os.path.join(BT, 'zipalign.exe'), '-f', '-P', '16', '4', raw, aligned)
+        ensure_keystore()
+        final = os.path.join(OUT, 'AstraVR.apk')
+        run(os.path.join(BT, 'apksigner.bat'), 'sign', '--ks', KS, '--ks-pass', f'pass:{KS_PASS}',
+            '--ks-key-alias', 'astravr', '--out', final, aligned)
+        print(f'{final}  {os.path.getsize(final) / 1e6:.1f} MB')
+        print('  ABIs:', ', '.join(ABIS))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == '__main__':
+    if '--no-build' not in sys.argv:
+        build()
+    package()

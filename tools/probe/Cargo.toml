@@ -1,0 +1,12 @@
+[package]
+name = "astra_probe"
+version = "0.1.0"
+edition = "2021"
+description = "Headless fake ALVR headset for testing the AstraVR host without a Quest"
+
+[dependencies]
+alvr_client_core = { path = "../../third_party/ALVR/alvr/client_core" }
+alvr_common = { path = "../../third_party/ALVR/alvr/common" }
+alvr_packets = { path = "../../third_party/ALVR/alvr/packets" }
+alvr_session = { path = "../../third_party/ALVR/alvr/session" }
+env_logger = "0.11"

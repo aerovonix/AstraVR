@@ -1,0 +1,131 @@
+# AstraVR
+
+An Android device as the "PC" for a standalone VR headset. AstraVR runs an ALVR
+streaming server on a phone or tablet. The headset runs the stock **ALVR client** and
+connects to it as it would to SteamVR on a desktop. Inside, you get a launcher, an
+environment, and your Android apps as windows around you.
+
+```
+ Android device (arm64)                                   Headset
+ ┌───────────────────────────────────────────┐   Wi-Fi   ┌───────────────────┐
+ │ AstraVR host (Rust NativeActivity)        │◄──────────│ ALVR client       │
+ │  ALVR server core (patched v20.14.1)      │ tracking, │ v20.14.1          │
+ │  GLES 3.2: environment, launcher, windows │ buttons   │                   │
+ │        │ (zero-copy input surface)        │──────────►│ decodes + shows   │
+ │  MediaCodec H.264 / HEVC / AV1 encoder    │ video,    │                   │
+ │  Audio mixer (theme, UI sounds, app audio)│ audio     │                   │
+ └───────────────────────────────────────────┘           └───────────────────┘
+```
+
+Developed on a Snapdragon 8 Elite tablet (Android 16) streaming to a Quest 1. Other
+devices and headsets should work but are untested; reports are welcome.
+
+## What it does
+
+- **Streaming**: the headset's resolution and refresh rates come from its handshake. You
+  choose a percentage of its resolution, one of its refresh rates, the codec (AV1 only
+  when the headset can decode it), bitrate, UDP or TCP, and the stream port.
+- **Headsets**: discovered headsets ask to connect, and you allow or forget them. You can
+  also add one by IP address. "Allow new headsets automatically" is off by default.
+- **Android apps in VR**: each app opens on its own virtual display, shown as a window you
+  can move, resize (if its manifest allows) and curve around you. Windows open at the size
+  and orientation the app asks for. A floating keyboard types into them, and their audio
+  plays in the headset instead of on the device's speakers.
+- **On the device's own screen**: a spectator view of what the headset sees, with no
+  system bars, for recording. Tap it for a touch version of the launcher.
+- **The Harbor**: a procedurally built night environment, with an original menu theme and
+  interface sounds made in Vital (sources in `sounds-src/`).
+
+## Install and run
+
+1. **Headset**: install the ALVR client **v20.14.1** (`alvr_client_android.apk` from the
+   [ALVR v20.14.1 release](https://github.com/alvr-org/ALVR/releases/tag/v20.14.1)).
+   The client and server versions must match.
+2. **Android device**: `adb install AstraVR.apk`, then open **AstraVR**.
+3. **Window helper** (for Android apps in VR): with the device on adb, run
+   ```powershell
+   powershell -File tools\wm-helper.ps1
+   ```
+   It runs as the adb shell user, which is what lets it create trusted virtual displays,
+   inject input and capture app audio. It keeps running after adb disconnects, until a
+   reboot. Run it again after updating AstraVR.
+4. Put both on the same network (5 or 6 GHz Wi-Fi) and open ALVR on the headset. It shows
+   up under **Headset** on the launcher; press **Allow**. If discovery doesn't reach it,
+   use **Add by IP** with the address the ALVR client shows.
+5. The first connection negotiates resolution, and ALVR then asks for a "restart": the
+   headset drops to its lobby and reconnects a few seconds later. That is expected.
+
+Logs: `adb logcat -s AstraVR`.
+
+### Files in `/sdcard/Android/data/dev.astravr.host/files/`
+
+| File | What |
+|---|---|
+| `stream.json`, `launcher.json` | Stream and launcher settings (written by the app) |
+| `menu_music.ogg` | Optional: your own menu music (Ogg Vorbis), played instead of the built-in theme |
+| `clients.txt` | Optional: `name ip` per line, imported into the headset list once (renamed after) |
+| `settings.txt` | Optional: `session_settings.<path> = <json>` per line, any ALVR setting |
+
+## Build
+
+Needs Rust (target `aarch64-linux-android`), `cargo-ndk`, the Android SDK (build-tools
+36.1.0, platform 35) and NDK 29, in `%LOCALAPPDATA%\Android\Sdk`.
+
+```powershell
+git submodule update --init --recursive
+```
+```powershell
+git -C third_party/ALVR apply ../../alvr-android.patch
+```
+```powershell
+python -I tools\package.py
+```
+
+The APK lands in `out/AstraVR.apk`, signed with a local key that is created on the first
+build (`tools/astravr.keystore`, not in the repo). `--with-x86_64` adds an x86_64 library
+for the emulator.
+
+### ALVR patches (`alvr-android.patch`)
+
+- `server_core/Cargo.toml`: `reqwest` without default TLS (it pulled in OpenSSL, unused).
+- `adb/src/commands.rs`: Android uses the Linux platform-tools constant.
+- `server_core/src/lib.rs`, `connection.rs`: an API for a host with no desktop dashboard.
+  It covers settings, manual and listed clients, the connected headset's capabilities,
+  disconnect, and game audio pushed as PCM.
+
+## Testing without a headset
+
+`tools/probe` is a headless fake headset built on ALVR's real client core. It sends
+tracking and reports the stream start, frame rate, bitrate, and whether every frame
+carries a pose it sent. It also saves the raw video.
+
+```powershell
+tools\probe\target\release\astra_probe.exe 20 out\probe.h264
+```
+
+On the Android emulator, list the probe as `probe 10.0.2.2` in `clients.txt` and switch the
+stream to TCP, because the emulator's NAT drops ALVR's UDP.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `host/src/` | The app (Rust): `lib.rs` main loop, `encoder.rs` MediaCodec, `gfx.rs`/`scene.rs` rendering, `launcher.rs` UI, `windows.rs` app windows and keyboard, `audio.rs` mixer, `session.rs` ALVR settings and headsets |
+| `host/java/` | Java helpers: `Wm`/`wm/Helper` (virtual displays, input, app audio capture via the shell user), `Immersive` |
+| `assets/` | The Harbor scene (glTF), menu theme, wind ambience, interface sounds |
+| `sounds-src/` | Vital presets and the script that renders the menu theme (`menu/compose_menu.py`) |
+| `tools/` | `package.py` (build), `wm-helper.ps1`, `probe/` (fake headset) |
+| `third_party/ALVR/` | ALVR v20.14.1 (submodule) + `alvr-android.patch` |
+
+## Roadmap
+
+- A dock for recent apps, the library and open windows; UI motion and smoother window dragging
+- Running Quest VR apps in this environment without modifying them
+- OpenXR runtime on the device
+
+## Credits
+
+- [ALVR](https://github.com/alvr-org/ALVR) (MIT) provides the streaming protocol and server core.
+- The theme and interface sounds were played on [Vital](https://vital.audio) from the
+  presets in `sounds-src/`.
+- UI by [egui](https://github.com/emilk/egui).

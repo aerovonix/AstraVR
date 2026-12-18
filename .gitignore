@@ -1,0 +1,18 @@
+# Build output
+/out/
+**/target/
+__pycache__/
+
+# Signing keys stay local
+*.keystore
+*.jks
+
+# Third-party binaries (the ALVR client comes from ALVR's releases)
+*.apk
+third_party/alvr_client_v20.14.1/
+
+# The separate Quest home project the Harbor scene came from
+reference/
+
+# Rendered stems (rebuild with sounds-src/menu/compose_menu.py)
+sounds-src/menu/out/*.wav
