@@ -60,7 +60,7 @@ def table(name, frames):
 SINE = harmonic_frame([1.0])
 SOFT = harmonic_frame([1.0, 0.35, 0.12, 0.05])
 AIRY = harmonic_frame([(1.0 / k) * np.exp(-k / 10) for k in range(1, 40)])
-GLASS = harmonic_frame([1.0, 0, 0.3, 0, 0.12, 0, 0.05])
+GLASS = harmonic_frame([1.0, 0.1, 0.06, 0.02])  # mostly sine: a soft glass, not a bell
 FLUTE = harmonic_frame([1.0, 0.18, 0.22, 0.04, 0.06])
 
 
@@ -122,29 +122,30 @@ def patch_sub(js):
 
 def patch_glass(js):
     st = js["settings"]
-    js.update(preset_name="Harbor Lights Glass", author="AstraVR", comments="starlight plucks")
+    js.update(preset_name="Harbor Lights Glass", author="AstraVR", comments="soft starlight plucks")
     for k in range(3):
         st["wavetables"][k] = table("Sine", [(0, SINE)])
     st["wavetables"][0] = table("Glass", [(0, GLASS)])
     st.update({
         "osc_1_on": 1, "osc_1_level": 0.6, "osc_1_unison_voices": 2, "osc_1_unison_detune": 3 ** 0.5,
         "osc_1_stereo_spread": 1,
-        "osc_2_on": 1, "osc_2_level": 0.0, "osc_2_transpose": 19, "osc_2_tune": 0.0,       # bright 12th
-        "osc_3_on": 1, "osc_3_level": 0.0, "osc_3_transpose": 28, "osc_3_tune": 0.0,       # 2 oct + maj 3rd
-        "osc_1_destination": 2, "osc_2_destination": 2, "osc_3_destination": 2,
-        "filter_1_on": 0, "filter_2_on": 0,
-        "env_1_attack": t4(0.002), "env_1_decay": t4(1.6), "env_1_sustain": 0.0, "env_1_release": t4(1.6),
+        "osc_2_on": 1, "osc_2_level": 0.0, "osc_2_transpose": 12, "osc_2_tune": 0.0,       # octave shimmer
+        "osc_3_on": 0, "osc_3_level": 0.0,
+        "osc_1_destination": 0, "osc_2_destination": 0,                                     # through the lowpass
+        "filter_1_on": 1, "filter_1_model": 0, "filter_1_style": 0, "filter_1_cutoff": 86, "filter_1_resonance": 0.0,
+        "filter_1_keytrack": 0.3, "filter_2_on": 0,
+        "env_1_attack": t4(0.008), "env_1_decay": t4(1.6), "env_1_sustain": 0.0, "env_1_release": t4(1.6),
         "env_1_decay_power": -4, "env_1_release_power": -4,
         "env_2_attack": t4(0.001), "env_2_decay": t4(0.35), "env_2_sustain": 0.0, "env_2_release": t4(0.3),
         "env_2_decay_power": -3,
         "env_3_attack": t4(0.001), "env_3_decay": t4(0.14), "env_3_sustain": 0.0, "env_3_release": t4(0.12),
         "env_3_decay_power": -3,
         "delay_on": 1, "delay_style": 1, "delay_sync": 0, "delay_frequency": float(np.log2(1 / DOTTED_EIGHTH)),
-        "delay_feedback": 0.42, "delay_dry_wet": 0.3, "delay_filter_cutoff": 80, "delay_filter_spread": 0.6,
-        "reverb_on": 1, "reverb_dry_wet": 0.4, "reverb_decay_time": float(np.log2(5.0)), "reverb_size": 0.9,
-        "reverb_high_shelf_gain": -3, "chorus_on": 0, "polyphony": 12, "velocity_track": 0.75,
+        "delay_feedback": 0.4, "delay_dry_wet": 0.28, "delay_filter_cutoff": 68, "delay_filter_spread": 0.5,
+        "reverb_on": 1, "reverb_dry_wet": 0.42, "reverb_decay_time": float(np.log2(5.0)), "reverb_size": 0.9,
+        "reverb_high_shelf_gain": -7, "chorus_on": 0, "polyphony": 12, "velocity_track": 0.45,
     })
-    set_mods(st, [("env_2", "osc_2_level", 0.32, 0), ("env_3", "osc_3_level", 0.16, 0)])
+    set_mods(st, [("env_2", "osc_2_level", 0.1, 0)])
     return js
 
 
@@ -212,13 +213,14 @@ def score():
     rng = np.random.default_rng(7)
     for bar in range(BARS):
         chord_bar = max(b for b in ARP_TONES if b <= bar)
-        tones = ARP_TONES[chord_bar]
+        # Keep the plucks below C6: higher, they turn glassy-harsh over the pad.
+        tones = [t - 12 if t > 83 else t for t in ARP_TONES[chord_bar]]
         # Sparse in the first half, fuller under the melody.
         steps = [0, 3, 6] if bar < 8 else [0, 2, 3, 5, 6, 7]
         order = [0, 2, 4, 3, 1, 4, 2, 3] if bar % 2 == 0 else [1, 3, 4, 2, 0, 3, 4, 1]
         for s in steps:
             n = tones[order[s] % len(tones)]
-            vel = int(np.clip(58 + 30 * rng.random() + (12 if s == 0 else 0), 40, 104))
+            vel = int(np.clip(50 + 26 * rng.random() + (10 if s == 0 else 0), 40, 92))
             glass.append((n, bar * 4.0 + s * 0.5, 0.45, vel))
     for beat, length, n in MELODY:
         lead.append((n, beat, length * 0.96, 84))
@@ -275,7 +277,7 @@ def main():
         json.dump(js, open(os.path.join(OUT, f"{js['preset_name']}.vital"), "w"))
         sf.write(os.path.join(OUT, f"stem_{name}.wav"), (stems[name] / (peak + 1e-9) * 0.8).T, SR, subtype="PCM_16")
 
-    level = {"pad": 0.62, "sub": 0.42, "glass": 0.36, "lead": 0.5}
+    level = {"pad": 0.62, "sub": 0.42, "glass": 0.3, "lead": 0.5}
     mix = sum(level[k] * stems[k] / (np.max(np.abs(stems[k])) + 1e-9) for k in stems)
     # Gentle saturation keeps chord peaks from spiking; then set the level the host expects
     # (it plays this at 0.55 with the wind under it).

@@ -129,3 +129,9 @@ stream to TCP, because the emulator's NAT drops ALVR's UDP.
 - The theme and interface sounds were played on [Vital](https://vital.audio) from the
   presets in `sounds-src/`.
 - UI by [egui](https://github.com/emilk/egui).
+
+## License
+
+MIT (see `LICENSE`), covering the code, the Harbor scene, the menu theme, the interface
+sounds and the Vital presets in this repository. ALVR, in `third_party/ALVR`, is MIT
+licensed by its own authors.
