@@ -60,7 +60,7 @@ def table(name, frames):
 SINE = harmonic_frame([1.0])
 SOFT = harmonic_frame([1.0, 0.35, 0.12, 0.05])
 AIRY = harmonic_frame([(1.0 / k) * np.exp(-k / 10) for k in range(1, 40)])
-GLASS = harmonic_frame([1.0, 0.1, 0.06, 0.02])  # mostly sine: a soft glass, not a bell
+
 FLUTE = harmonic_frame([1.0, 0.18, 0.22, 0.04, 0.06])
 
 
@@ -120,32 +120,28 @@ def patch_sub(js):
     return js
 
 
-def patch_glass(js):
+def patch_shimmer(js):
     st = js["settings"]
-    js.update(preset_name="Harbor Lights Glass", author="AstraVR", comments="soft starlight plucks")
-    for k in range(3):
-        st["wavetables"][k] = table("Sine", [(0, SINE)])
-    st["wavetables"][0] = table("Glass", [(0, GLASS)])
+    js.update(preset_name="Harbor Lights Shimmer", author="AstraVR", comments="tiny sine blips in a long reverb")
+    st["wavetables"][0] = table("Sine", [(0, SINE)])
+    st["wavetables"][1] = table("Sine", [(0, SINE)])
     st.update({
-        "osc_1_on": 1, "osc_1_level": 0.6, "osc_1_unison_voices": 2, "osc_1_unison_detune": 3 ** 0.5,
-        "osc_1_stereo_spread": 1,
-        "osc_2_on": 1, "osc_2_level": 0.0, "osc_2_transpose": 12, "osc_2_tune": 0.0,       # octave shimmer
-        "osc_3_on": 0, "osc_3_level": 0.0,
-        "osc_1_destination": 0, "osc_2_destination": 0,                                     # through the lowpass
-        "filter_1_on": 1, "filter_1_model": 0, "filter_1_style": 0, "filter_1_cutoff": 86, "filter_1_resonance": 0.0,
-        "filter_1_keytrack": 0.3, "filter_2_on": 0,
-        "env_1_attack": t4(0.008), "env_1_decay": t4(1.6), "env_1_sustain": 0.0, "env_1_release": t4(1.6),
-        "env_1_decay_power": -4, "env_1_release_power": -4,
-        "env_2_attack": t4(0.001), "env_2_decay": t4(0.35), "env_2_sustain": 0.0, "env_2_release": t4(0.3),
-        "env_2_decay_power": -3,
-        "env_3_attack": t4(0.001), "env_3_decay": t4(0.14), "env_3_sustain": 0.0, "env_3_release": t4(0.12),
-        "env_3_decay_power": -3,
+        "osc_1_on": 1, "osc_1_level": 0.6, "osc_1_unison_voices": 1, "osc_1_destination": 0,
+        "osc_2_on": 1, "osc_2_level": 0.0, "osc_2_transpose": 12, "osc_2_destination": 0,   # octave glint
+        "osc_3_on": 0,
+        "filter_1_on": 1, "filter_1_model": 0, "filter_1_style": 0, "filter_1_cutoff": 110, "filter_1_resonance": 0.0,
+        "filter_2_on": 0,
+        "env_1_attack": t4(0.004), "env_1_decay": t4(0.16), "env_1_sustain": 0.0, "env_1_release": t4(0.14),
+        "env_1_decay_power": -3,
+        "env_2_attack": t4(0.002), "env_2_decay": t4(0.06), "env_2_sustain": 0.0, "env_2_release": t4(0.05),
         "delay_on": 1, "delay_style": 1, "delay_sync": 0, "delay_frequency": float(np.log2(1 / DOTTED_EIGHTH)),
-        "delay_feedback": 0.4, "delay_dry_wet": 0.28, "delay_filter_cutoff": 68, "delay_filter_spread": 0.5,
-        "reverb_on": 1, "reverb_dry_wet": 0.42, "reverb_decay_time": float(np.log2(5.0)), "reverb_size": 0.9,
-        "reverb_high_shelf_gain": -7, "chorus_on": 0, "polyphony": 12, "velocity_track": 0.45,
+        "delay_feedback": 0.55, "delay_dry_wet": 0.4, "delay_filter_cutoff": 88, "delay_filter_spread": 0.7,
+        "reverb_on": 1, "reverb_dry_wet": 0.82, "reverb_decay_time": float(np.log2(9.0)), "reverb_size": 1.0,
+        "reverb_high_shelf_gain": -2, "reverb_pre_low_cutoff": 60,
+        "chorus_on": 1, "chorus_dry_wet": 0.3, "chorus_feedback": 0.2, "chorus_mod_depth": 0.6,
+        "polyphony": 16, "velocity_track": 0.5,
     })
-    set_mods(st, [("env_2", "osc_2_level", 0.1, 0)])
+    set_mods(st, [("env_2", "osc_2_level", 0.25, 0)])
     return js
 
 
@@ -186,11 +182,21 @@ CHORDS = [  # (bar, bass, voicing)
     (14, 33, [52, 57, 59, 62]),   # Asus4
     (15, 33, [52, 57, 61, 64]),   # A
 ]
-# Upper chord tones for the glass arpeggio, per two-bar chord.
+# Upper chord tones per two-bar chord (the shimmer plays them an octave up).
 ARP_TONES = {0: [74, 76, 78, 81, 85], 2: [71, 73, 74, 78, 81], 4: [74, 78, 79, 81, 85], 6: [76, 78, 81, 83, 88],
              8: [71, 74, 76, 78, 83], 10: [73, 76, 78, 81, 85], 12: [74, 76, 78, 79, 83], 14: [74, 76, 81, 83, 88]}
 
-MELODY = [  # (beat, length, note) - enters at bar 9
+MELODY = [  # (beat, length, note) - the lead carries the whole loop
+    # Bars 1-8: a rising question over the first four chords.
+    (0.0, 1.5, 76), (1.5, 0.5, 78), (2.0, 2.0, 81),
+    (4.0, 3.0, 78), (7.0, 1.0, 76),
+    (8.0, 1.5, 74), (9.5, 0.5, 73), (10.0, 2.0, 74),
+    (12.0, 2.0, 78), (14.0, 1.0, 76), (15.0, 1.0, 73),
+    (16.0, 1.5, 71), (17.5, 0.5, 73), (18.0, 2.0, 74),
+    (20.0, 3.0, 78), (23.0, 1.0, 76),
+    (24.0, 2.0, 76), (26.0, 1.0, 78), (27.0, 1.0, 76),
+    (28.0, 3.5, 69),
+    # Bars 9-16: the answer.
     (32.0, 1.5, 71), (33.5, 0.5, 69), (34.0, 1.0, 71), (35.0, 1.0, 74),
     (36.0, 3.0, 78), (39.0, 1.0, 76),
     (40.0, 2.0, 73), (42.0, 1.0, 69), (43.0, 1.0, 73),
@@ -203,30 +209,27 @@ MELODY = [  # (beat, length, note) - enters at bar 9
 
 
 def score():
-    pad, sub, glass, lead = [], [], [], []
+    pad, sub, shimmer, lead = [], [], [], []
     for i, (bar, bass, voicing) in enumerate(CHORDS):
         end_bar = CHORDS[i + 1][0] if i + 1 < len(CHORDS) else BARS
         start, length = bar * 4.0, (end_bar - bar) * 4.0
         for k, n in enumerate(voicing):
             pad.append((n, start + 0.03 * k, length - 0.1, 78 - 4 * k))
         sub.append((bass + 12 if bass < 33 else bass, start, length - 0.15, 80))
-    rng = np.random.default_rng(7)
+    # Shimmer: a few tiny blips per bar, an octave above the old arpeggio, placed on random
+    # sixteenths (fixed seed) and left to ring in the reverb and echoes.
+    rng = np.random.default_rng(11)
     for bar in range(BARS):
         chord_bar = max(b for b in ARP_TONES if b <= bar)
-        # Keep the plucks below C6: higher, they turn glassy-harsh over the pad.
-        tones = [t - 12 if t > 83 else t for t in ARP_TONES[chord_bar]]
-        # Sparse in the first half, fuller under the melody.
-        steps = [0, 3, 6] if bar < 8 else [0, 2, 3, 5, 6, 7]
-        order = [0, 2, 4, 3, 1, 4, 2, 3] if bar % 2 == 0 else [1, 3, 4, 2, 0, 3, 4, 1]
-        for s in steps:
-            n = tones[order[s] % len(tones)]
-            vel = int(np.clip(50 + 26 * rng.random() + (10 if s == 0 else 0), 40, 92))
-            glass.append((n, bar * 4.0 + s * 0.5, 0.45, vel))
+        tones = [t + 12 for t in ARP_TONES[chord_bar] if t + 12 <= 98]
+        count = 3 if bar < 8 else 4
+        for slot in sorted(rng.choice(16, size=count, replace=False)):
+            n = tones[rng.integers(len(tones))]
+            vel = int(rng.integers(44, 76))
+            shimmer.append((n, bar * 4.0 + slot * 0.25, 0.12, vel))
     for beat, length, n in MELODY:
         lead.append((n, beat, length * 0.96, 84))
-    # A two-note call in the first half, so the lead is not new when it enters.
-    lead += [(76, 22.0, 1.0, 62), (78, 23.0, 2.6, 66)]
-    return {"pad": pad, "sub": sub, "glass": glass, "lead": lead}
+    return {"pad": pad, "sub": sub, "shimmer": shimmer, "lead": lead}
 
 
 # ------------------------------------------------------------------ render
@@ -269,7 +272,7 @@ def main():
     n = int(round(LOOP * SR))
     xfade = int(0.25 * SR)
     stems = {}
-    for name, fn in (("pad", patch_pad), ("sub", patch_sub), ("glass", patch_glass), ("lead", patch_lead)):
+    for name, fn in (("pad", patch_pad), ("sub", patch_sub), ("shimmer", patch_shimmer), ("lead", patch_lead)):
         a, js = render(v, base, fn, parts[name])
         stems[name] = seamless(a, n, xfade)
         peak = np.max(np.abs(stems[name]))
@@ -277,7 +280,7 @@ def main():
         json.dump(js, open(os.path.join(OUT, f"{js['preset_name']}.vital"), "w"))
         sf.write(os.path.join(OUT, f"stem_{name}.wav"), (stems[name] / (peak + 1e-9) * 0.8).T, SR, subtype="PCM_16")
 
-    level = {"pad": 0.62, "sub": 0.42, "glass": 0.3, "lead": 0.5}
+    level = {"pad": 0.55, "sub": 0.42, "shimmer": 0.5, "lead": 0.68}
     mix = sum(level[k] * stems[k] / (np.max(np.abs(stems[k])) + 1e-9) for k in stems)
     # Gentle saturation keeps chord peaks from spiking; then set the level the host expects
     # (it plays this at 0.55 with the wind under it).
