@@ -11,10 +11,24 @@ Output: out/AstraVR.apk
 import os, sys, subprocess, shutil, tempfile, zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SDK = os.path.expandvars(r'%LOCALAPPDATA%\Android\Sdk')
-BT = os.path.join(SDK, 'build-tools', '36.1.0')
+SDK = (os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT')
+       or os.path.expandvars(r'%LOCALAPPDATA%\Android\Sdk'))
+
+
+def pick(kind, preferred):
+    """The preferred SDK component version if installed, else the newest one there."""
+    base = os.path.join(SDK, kind)
+    if os.path.isdir(os.path.join(base, preferred)):
+        return os.path.join(base, preferred)
+    have = sorted(os.listdir(base), key=lambda v: [int(x) if x.isdigit() else 0 for x in v.replace('-', '.').split('.')]) if os.path.isdir(base) else []
+    if not have:
+        raise SystemExit(f'no {kind} in {SDK}')
+    return os.path.join(base, have[-1])
+
+
+BT = pick('build-tools', '36.1.0')
 JAR = os.path.join(SDK, 'platforms', 'android-35', 'android.jar')
-NDK_DIR = os.path.join(SDK, 'ndk', '29.0.14206865')
+NDK_DIR = os.environ.get('ANDROID_NDK_HOME') or pick('ndk', '29.0.14206865')
 TARGET = os.path.join(ROOT, 'third_party', 'ALVR', 'target')
 KS = os.path.join(ROOT, 'tools', 'astravr.keystore')
 KS_PASS = 'astravr'

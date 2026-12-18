@@ -1,0 +1,62 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, dev]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    # tools/package.py drives the Windows Android SDK tools (d8.bat, apksigner.bat).
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Apply the ALVR patches
+        run: git -C third_party/ALVR apply ../../alvr-android.patch
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK components
+        shell: pwsh
+        run: |
+          $sdkm = Join-Path $env:ANDROID_HOME 'cmdline-tools\latest\bin\sdkmanager.bat'
+          1..30 | ForEach-Object { 'y' } | & $sdkm --licenses | Out-Null
+          & $sdkm "build-tools;36.1.0" "platforms;android-35" "ndk;29.0.14206865" | Select-Object -Last 3
+
+      - name: Rust for Android
+        run: rustup target add aarch64-linux-android
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "host -> ../third_party/ALVR/target"
+
+      - name: Build and package
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}\ndk\29.0.14206865
+        run: python -I tools/package.py
+
+      # Signed with a throwaway key made for this run: fine for testing, but it won't install
+      # over a build signed with your own key (uninstall that first).
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AstraVR-${{ github.sha }}
+          path: out/AstraVR.apk
+          if-no-files-found: error

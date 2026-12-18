@@ -1,0 +1,35 @@
+name: Something's wrong
+description: A crash, a stream that won't start, an app that misbehaves in VR
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Android device and Android version
+      placeholder: e.g. a tablet on Android 16
+    validations:
+      required: true
+  - type: input
+    id: headset
+    attributes:
+      label: Headset and ALVR client version
+      placeholder: e.g. Quest 3, ALVR client 20.14.1
+    validations:
+      required: true
+  - type: dropdown
+    id: link
+    attributes:
+      label: Connection
+      options: [Wi-Fi, USB (adb reverse), Other]
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: "`adb logcat -d -s AstraVR:*` from around when it happened"
+      render: text
