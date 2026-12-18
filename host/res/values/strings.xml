@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AstraVR</string>
+    <string name="app_description">Streams VR from this device to an ALVR headset, with a launcher and Android apps in VR.</string>
+</resources>

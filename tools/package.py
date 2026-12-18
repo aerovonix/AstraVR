@@ -76,7 +76,8 @@ MANIFEST = '''<?xml version="1.0" encoding="utf-8"?>
         <intent><action android:name="android.intent.action.MAIN" /><category android:name="com.google.intent.category.DAYDREAM" /></intent>
     </queries>
     <uses-feature android:glEsVersion="0x00030002" android:required="true" />
-    <application android:label="AstraVR" android:hasCode="true" android:allowBackup="false"
+    <application android:label="@string/app_name" android:description="@string/app_description"
+        android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:hasCode="true" android:allowBackup="false"
         android:appCategory="game" android:isGame="true"
         android:extractNativeLibs="true" android:usesCleartextTraffic="true">
         <activity android:name="android.app.NativeActivity" android:exported="true"
@@ -116,7 +117,17 @@ def ensure_keystore():
         '-dname', 'CN=AstraVR')
 
 
-def package(version_code=1, version_name='0.1.0'):
+def cargo_version():
+    """host/Cargo.toml's version, and a version code from it (1.2.3 -> 10203)."""
+    import re
+    text = open(os.path.join(ROOT, 'host', 'Cargo.toml'), encoding='utf-8').read()
+    name = re.search(r'^version\s*=\s*"([^"]+)"', text, re.M).group(1)
+    major, minor, patch = (int(re.match(r'\d+', x).group()) for x in (name.split('.') + ['0', '0'])[:3])
+    return major * 10000 + minor * 100 + patch, name
+
+
+def package():
+    version_code, version_name = cargo_version()
     os.makedirs(OUT, exist_ok=True)
     work = tempfile.mkdtemp(prefix='astravr_pkg_')
     try:
@@ -125,8 +136,11 @@ def package(version_code=1, version_name='0.1.0'):
         shutil.copytree(os.path.join(ROOT, 'assets'), assets)
         man = os.path.join(work, 'AndroidManifest.xml')
         open(man, 'w').write(MANIFEST.format(vc=version_code, vn=version_name))
+        # Resources: the launcher icon and the app's name and description.
+        res = os.path.join(work, 'res.zip')
+        run(os.path.join(BT, 'aapt2.exe'), 'compile', '--dir', os.path.join(ROOT, 'host', 'res'), '-o', res)
         raw = os.path.join(work, 'raw.apk')
-        run(os.path.join(BT, 'aapt2.exe'), 'link', '-o', raw, '-I', JAR, '--manifest', man,
+        run(os.path.join(BT, 'aapt2.exe'), 'link', '-o', raw, '-I', JAR, '--manifest', man, res,
             '-A', assets, '-0', 'png', '-0', 'ogg', '-0', 'bin')
 
         # Java side (foreground service): javac against android.jar, then d8 to dex.
@@ -155,7 +169,7 @@ def package(version_code=1, version_name='0.1.0'):
         final = os.path.join(OUT, 'AstraVR.apk')
         run(os.path.join(BT, 'apksigner.bat'), 'sign', '--ks', KS, '--ks-pass', f'pass:{KS_PASS}',
             '--ks-key-alias', 'astravr', '--out', final, aligned)
-        print(f'{final}  {os.path.getsize(final) / 1e6:.1f} MB')
+        print(f'{final}  {os.path.getsize(final) / 1e6:.1f} MB  (version {version_name}, code {version_code})')
         print('  ABIs:', ', '.join(ABIS))
     finally:
         shutil.rmtree(work, ignore_errors=True)
