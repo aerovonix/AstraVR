@@ -1,0 +1,3 @@
+# The ALVR patch must keep LF endings on every platform, or git apply fails against
+# ALVR's LF sources on Windows clones (core.autocrlf).
+*.patch text eol=lf
