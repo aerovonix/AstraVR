@@ -4,6 +4,7 @@
 //! SteamVR on a PC. Frames are rendered with GLES straight into the hardware
 //! encoder's input surface (MediaCodec), so nothing is copied through the CPU.
 
+mod ambience;
 mod android;
 mod audio;
 mod egl;
@@ -134,13 +135,23 @@ fn android_main(app: AndroidApp) {
         if own.is_some() {
             info!("playing menu_music.ogg from the app's files folder");
         }
+        // The blips are tuned to the built-in theme (D major pentatonic): only with it.
+        let blips = if own.is_some() {
+            Vec::new()
+        } else {
+            ambience::KINDS
+                .iter()
+                .flat_map(|k| ambience::NOTES.iter().map(move |n| format!("audio/blips/{k}_{n}.ogg")))
+                .map(|p| std::ffi::CString::new(p).ok().and_then(|p| read(&p)))
+                .collect()
+        };
         let music = own.or_else(|| read(c"audio/menu_loop.ogg"));
         let loops: Vec<(Vec<u8>, f32)> = [(music, 0.55), (read(c"audio/wind_loop.ogg"), 0.25)]
             .into_iter()
             .filter_map(|(b, g)| b.map(|b| (b, g)))
             .collect();
         let clips = audio::Sfx::ALL.iter().map(|s| read(s.asset())).collect();
-        match audio::start(loops, clips) {
+        match audio::start(loops, clips, blips) {
             Ok(a) => Some(a),
             Err(e) => {
                 warn!("audio mixer: {e}");
@@ -446,6 +457,10 @@ fn android_main(app: AndroidApp) {
             let at = targets[active_hand].as_ref();
             let on_launcher = matches!(at, Some((windows::Target::Launcher, _)));
             let mut tick = false;
+            if let Some(a) = &sound {
+                let f = head.pose.orientation * -Vec3::Z;
+                a.set_head_yaw(f.x.atan2(-f.z));
+            }
             // Interface sounds lean towards where the laser points.
             let pan = at.map_or(0.0, |(_, h)| {
                 let d = (h.point - head.pose.position).normalize_or_zero();

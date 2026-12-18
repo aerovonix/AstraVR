@@ -93,6 +93,8 @@ pub struct Audio {
     env_volume: AtomicU32,
     /// The Harbor scene is showing (its sound only plays there).
     pub harbor: AtomicBool,
+    /// Where the head faces, in radians (positive turning right), for placing the blips.
+    head_yaw: AtomicU32,
     app: Mutex<VecDeque<i16>>,
     pub port: u16,
     pub token: String,
@@ -105,6 +107,9 @@ impl Audio {
     fn env_volume(&self) -> f32 {
         f32::from_bits(self.env_volume.load(Ordering::Relaxed))
     }
+    pub fn set_head_yaw(&self, yaw: f32) {
+        self.head_yaw.store(yaw.to_bits(), Ordering::Relaxed);
+    }
 
     /// Plays an interface sound; `pan` runs from -1 (left) to 1 (right).
     pub fn play(&self, s: Sfx, pan: f32) {
@@ -115,8 +120,9 @@ impl Audio {
 }
 
 /// Starts the mixer. `loops` are Ogg Vorbis files with a gain each; `clips` holds the
-/// file for each of `Sfx::ALL`, in order.
-pub fn start(loops: Vec<(Vec<u8>, f32)>, clips: Vec<Option<Vec<u8>>>) -> std::io::Result<Arc<Audio>> {
+/// file for each of `Sfx::ALL`, in order; `blips` the ambience's, in `ambience` file order
+/// (empty: no blips).
+pub fn start(loops: Vec<(Vec<u8>, f32)>, clips: Vec<Option<Vec<u8>>>, blips: Vec<Option<Vec<u8>>>) -> std::io::Result<Arc<Audio>> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let mut tok = [0u8; 16];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
@@ -128,6 +134,7 @@ pub fn start(loops: Vec<(Vec<u8>, f32)>, clips: Vec<Option<Vec<u8>>>) -> std::io
         env_on: AtomicBool::new(true),
         env_volume: AtomicU32::new(0.6f32.to_bits()),
         harbor: AtomicBool::new(true),
+        head_yaw: AtomicU32::new(0f32.to_bits()),
         app: Mutex::new(VecDeque::new()),
         port: listener.local_addr()?.port(),
         token: tok.iter().map(|b| format!("{b:02x}")).collect(),
@@ -175,10 +182,10 @@ pub fn start(loops: Vec<(Vec<u8>, f32)>, clips: Vec<Option<Vec<u8>>>) -> std::io
     let a = Arc::clone(&audio);
     thread::Builder::new().name("audio-mix".into()).spawn(move || {
         let t0 = Instant::now();
-        let tracks: Vec<(Vec<f32>, f32)> = loops
+        let mut tracks: Vec<LoopTrack> = loops
             .into_iter()
-            .filter_map(|(bytes, gain)| match decode(&bytes) {
-                Ok(s) => Some((s, gain)),
+            .filter_map(|(bytes, gain)| match LoopTrack::new(bytes, gain) {
+                Ok(t) => Some(t),
                 Err(e) => {
                     log::warn!("audio loop: {e}");
                     None
@@ -200,15 +207,24 @@ pub fn start(loops: Vec<(Vec<u8>, f32)>, clips: Vec<Option<Vec<u8>>>) -> std::io
                 }
             })
             .collect();
+        // Blips are mono: keep the left channel of what `decode` gives.
+        let blips: Vec<Vec<f32>> = blips
+            .into_iter()
+            .map(|b| b.as_deref().and_then(|b| decode(b).ok()).map_or(Vec::new(), |v| v.iter().step_by(2).copied().collect()))
+            .collect();
+        let blip_count = blips.iter().filter(|c| !c.is_empty()).count();
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+        let mut ambience = crate::ambience::Ambience::new(if blip_count > 0 { blips } else { Vec::new() }, seed);
+        let mut amb = vec![0f32; CHUNK * 2];
         log::info!(
-            "audio: {} loops, {} interface sounds decoded in {:.1} s",
+            "audio: {} loops, {} interface sounds, {} blips ready in {:.1} s",
             tracks.len(),
             clips.iter().filter(|c| !c.is_empty()).count(),
+            blip_count,
             t0.elapsed().as_secs_f32()
         );
         let mut voices: Vec<Voice> = Vec::new();
         let mut last_start = [None::<Instant>; Sfx::ALL.len()];
-        let mut pos = vec![0usize; tracks.len()];
         let mut out = vec![0i16; CHUNK * 2];
         // Environment fade: linear in time, shaped with smoothstep so it eases in and out.
         // Out over 1.5 s (an app window opened), in over 2 s.
@@ -241,6 +257,12 @@ pub fn start(loops: Vec<(Vec<u8>, f32)>, clips: Vec<Option<Vec<u8>>>) -> std::io
             }
             let audible = a.env_on.load(Ordering::Relaxed) && a.harbor.load(Ordering::Relaxed);
             env_level = a.env_volume();
+            // The fade moves less than 1% per chunk, so the blips take its value at the start.
+            {
+                let f = env_fade;
+                amb.fill(0.0);
+                ambience.mix(&mut amb, env_level * f * f * (3.0 - 2.0 * f), f32::from_bits(a.head_yaw.load(Ordering::Relaxed)));
+            }
             let mut app = a.app.lock().unwrap();
             // Wait for 30 ms of app audio after an underrun before playing it again.
             if app.len() >= CHUNK * 2 * 3 {
@@ -257,15 +279,14 @@ pub fn start(loops: Vec<(Vec<u8>, f32)>, clips: Vec<Option<Vec<u8>>>) -> std::io
                 let env_gain = env_level * env_fade * env_fade * (3.0 - 2.0 * env_fade);
                 let mut l = 0.0f32;
                 let mut r = 0.0f32;
-                if env_gain > 0.0005 {
-                    for (t, (s, g)) in tracks.iter().enumerate() {
-                        let p = pos[t];
-                        l += s[p] * g;
-                        r += s[p + 1] * g;
-                    }
+                // Loops keep moving while silent, so they come back where they would be.
+                for t in &mut tracks {
+                    let [tl, tr] = t.frame();
+                    l += tl * t.gain;
+                    r += tr * t.gain;
                 }
-                l *= env_gain;
-                r *= env_gain;
+                l = l * env_gain + amb[2 * i];
+                r = r * env_gain + amb[2 * i + 1];
                 for v in &mut voices {
                     let c = &clips[v.clip];
                     if v.pos + 1 < c.len() {
@@ -280,9 +301,6 @@ pub fn start(loops: Vec<(Vec<u8>, f32)>, clips: Vec<Option<Vec<u8>>>) -> std::io
                 }
                 out[2 * i] = (l.clamp(-1.0, 1.0) * 32767.0) as i16;
                 out[2 * i + 1] = (r.clamp(-1.0, 1.0) * 32767.0) as i16;
-                for (t, (s, _)) in tracks.iter().enumerate() {
-                    pos[t] = (pos[t] + 2) % s.len();
-                }
             }
             drop(app);
             voices.retain(|v| v.pos + 1 < clips[v.clip].len());
@@ -292,6 +310,83 @@ pub fn start(loops: Vec<(Vec<u8>, f32)>, clips: Vec<Option<Vec<u8>>>) -> std::io
         }
     })?;
     Ok(audio)
+}
+
+type OggReader = lewton::inside_ogg::OggStreamReader<std::io::Cursor<Arc<[u8]>>>;
+
+/// A looping Ogg Vorbis track, decoded as it plays (a long bed fully decoded would take
+/// tens of megabytes), and resampled to 48 kHz by linear interpolation if it isn't.
+struct LoopTrack {
+    data: Arc<[u8]>,
+    reader: OggReader,
+    gain: f32,
+    /// Source frames per output frame.
+    step: f64,
+    frac: f64,
+    prev: [f32; 2],
+    next: [f32; 2],
+    decoded: VecDeque<[f32; 2]>,
+}
+
+impl LoopTrack {
+    fn new(bytes: Vec<u8>, gain: f32) -> Result<Self, String> {
+        let data: Arc<[u8]> = bytes.into();
+        let reader = Self::open(&data)?;
+        let step = reader.ident_hdr.audio_sample_rate as f64 / RATE as f64;
+        let mut t = Self { data, reader, gain, step, frac: 0.0, prev: [0.0; 2], next: [0.0; 2], decoded: VecDeque::new() };
+        // Check that it decodes to something before trusting it in the loop.
+        t.fill()?;
+        t.prev = t.source();
+        t.next = t.source();
+        Ok(t)
+    }
+
+    fn open(data: &Arc<[u8]>) -> Result<OggReader, String> {
+        lewton::inside_ogg::OggStreamReader::new(std::io::Cursor::new(Arc::clone(data))).map_err(|e| e.to_string())
+    }
+
+    /// Decodes until there is audio, going back to the start at the end of the file.
+    fn fill(&mut self) -> Result<(), String> {
+        let mut restarts = 0;
+        while self.decoded.is_empty() {
+            match self.reader.read_dec_packet_itl() {
+                Ok(Some(pkt)) => {
+                    let ch = (self.reader.ident_hdr.audio_channels as usize).max(1);
+                    self.decoded.extend(pkt.chunks_exact(ch).map(|f| {
+                        let l = f[0] as f32 / 32768.0;
+                        [l, if ch > 1 { f[1] as f32 / 32768.0 } else { l }]
+                    }));
+                }
+                Ok(None) | Err(_) => {
+                    restarts += 1;
+                    if restarts > 2 {
+                        return Err("no audio in the file".into());
+                    }
+                    self.reader = Self::open(&self.data)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn source(&mut self) -> [f32; 2] {
+        if self.fill().is_err() {
+            return [0.0; 2];
+        }
+        self.decoded.pop_front().unwrap_or([0.0; 2])
+    }
+
+    fn frame(&mut self) -> [f32; 2] {
+        let f = self.frac as f32;
+        let out = [self.prev[0] + (self.next[0] - self.prev[0]) * f, self.prev[1] + (self.next[1] - self.prev[1]) * f];
+        self.frac += self.step;
+        while self.frac >= 1.0 {
+            self.frac -= 1.0;
+            self.prev = self.next;
+            self.next = self.source();
+        }
+        out
+    }
 }
 
 /// Decodes an Ogg Vorbis file to interleaved stereo f32 at 48 kHz.

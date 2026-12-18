@@ -16,3 +16,4 @@ reference/
 
 # Rendered stems (rebuild with sounds-src/menu/compose_menu.py)
 sounds-src/menu/out/*.wav
+sounds-src/menu/out/*.ogg

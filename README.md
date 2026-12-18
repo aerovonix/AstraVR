@@ -33,8 +33,9 @@ devices and headsets should work but are untested; reports are welcome.
   plays in the headset instead of on the device's speakers.
 - **On the device's own screen**: a spectator view of what the headset sees, with no
   system bars, for recording. Tap it for a touch version of the launcher.
-- **The Harbor**: a procedurally built night environment, with an original menu theme and
-  interface sounds made in Vital (sources in `sounds-src/`).
+- **The Harbor**: a procedurally built night environment, with original music and sounds made
+  in Vital (sources in `sounds-src/`): a slow, stretched ambient bed, and small glass blips that
+  appear around you, stay put in the room as you turn, and ring out in a large reverb.
 
 ## Install and run
 
@@ -113,7 +114,7 @@ stream to TCP, because the emulator's NAT drops ALVR's UDP.
 | `host/src/` | The app (Rust): `lib.rs` main loop, `encoder.rs` MediaCodec, `gfx.rs`/`scene.rs` rendering, `launcher.rs` UI, `windows.rs` app windows and keyboard, `audio.rs` mixer, `session.rs` ALVR settings and headsets |
 | `host/java/` | Java helpers: `Wm`/`wm/Helper` (virtual displays, input, app audio capture via the shell user), `Immersive` |
 | `assets/` | The Harbor scene (glTF), menu theme, wind ambience, interface sounds |
-| `sounds-src/` | Vital presets and the script that renders the menu theme (`menu/compose_menu.py`) |
+| `sounds-src/` | Vital presets and the menu audio scripts: `menu/compose_menu.py` (the theme), `menu/make_ambient.py` (stretched bed and blips), `menu/preview_ambience.py` (renders a listening preview with the host's own blip engine) |
 | `tools/` | `package.py` (build), `wm-helper.ps1`, `probe/` (fake headset) |
 | `third_party/ALVR/` | ALVR v20.14.1 (submodule) + `alvr-android.patch` |
 

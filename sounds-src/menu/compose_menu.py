@@ -5,8 +5,9 @@ AstraVR's menu theme ("Harbor Lights"): four Vital patches played from the score
 rendered headlessly through the Vital VST3 (pedalboard), mixed into a seamless loop.
 
 Needs: Vital (VST3, free from vital.audio), and `pip install pedalboard mido numpy soundfile`.
-Writes the loop as assets/audio/menu_loop.ogg, plus stems and the four .vital presets in
-OUTDIR (default: this folder's `out/`), so the parts can be opened and changed in Vital.
+Writes the loop (theme.ogg, menu_loop.wav), its stems and the .vital presets to OUTDIR
+(default: this folder's `out/`), so the parts can be opened and changed in Vital.
+make_ambient.py then turns the stems into the game's menu bed and blips.
 
 The loop is seamless: the score is rendered three times in a row and the middle pass kept,
 so reverb and delay tails at its start come from its own end. Free-running LFOs are set to
@@ -23,14 +24,26 @@ from mido import Message  # noqa: E402
 from pedalboard import load_plugin  # noqa: E402
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "out")
-ASSET = os.path.join(HERE, "..", "..", "assets", "audio", "menu_loop.ogg")
+ASSET = os.path.join(OUT, "theme.ogg")
 VST = os.environ.get("VITAL_VST3", r"C:\Program Files\Common Files\VST3\Vital.vst3")
 SR = 48000
 
-BPM = 76.0
+BPM = 56.0
 BEAT = 60.0 / BPM
 BARS = 16
 LOOP = BARS * 4 * BEAT  # seconds
+LOOP_BEATS = BARS * 4
+
+# Free tempo: no steady pulse. Time stretches and squeezes along the loop (sums of whole
+# cycles per loop, so it lands back on the start), and every note sits a little off the
+# grid. With these amplitudes the tempo drifts by up to about +-40% but never stalls.
+WARP = [(1, 1.6), (2, 0.8), (3, 0.4)]  # (cycles per loop, amplitude in beats)
+
+
+def when(beat):
+    """Seconds from the top of the loop for a (possibly fractional) beat."""
+    w = sum(a * np.sin(2 * np.pi * k * beat / LOOP_BEATS) for k, a in WARP)
+    return (beat + w) * BEAT
 
 
 def t4(sec):  # Vital envelope times are stored as seconds ** 0.25
@@ -77,7 +90,9 @@ def set_mods(st, routes):
         st[f"modulation_{n}_bypass"] = 0.0
 
 
-DOTTED_EIGHTH = 0.75 * BEAT
+# Echo times that match no beat, so the echoes don't tick out a tempo either.
+ECHO_SHIMMER = 0.83
+ECHO_LEAD = 0.97
 
 
 def patch_pad(js):
@@ -91,8 +106,8 @@ def patch_pad(js):
         "osc_2_on": 1, "osc_2_level": 0.3, "osc_2_transpose": -12, "osc_2_destination": 0, "osc_2_unison_voices": 1,
         "filter_1_on": 1, "filter_1_model": 0, "filter_1_style": 0, "filter_1_cutoff": 58, "filter_1_resonance": 0.18,
         "filter_1_keytrack": 0,
-        "env_1_attack": t4(1.4), "env_1_attack_power": 1.5, "env_1_decay": t4(3.0), "env_1_sustain": 0.75,
-        "env_1_release": t4(2.6), "env_1_release_power": -3,
+        "env_1_attack": t4(2.6), "env_1_attack_power": 1.5, "env_1_decay": t4(4.0), "env_1_sustain": 0.8,
+        "env_1_release": t4(4.5), "env_1_release_power": -3,
         "chorus_on": 1, "chorus_dry_wet": 0.4, "chorus_feedback": 0.15, "chorus_mod_depth": 0.45,
         "reverb_on": 1, "reverb_dry_wet": 0.45, "reverb_decay_time": float(np.log2(6.0)), "reverb_size": 0.9,
         "reverb_high_shelf_gain": -5, "reverb_pre_low_cutoff": 30,
@@ -105,19 +120,38 @@ def patch_pad(js):
     return js
 
 
-def patch_sub(js):
+def patch_drone(js):
     st = js["settings"]
-    js.update(preset_name="Harbor Lights Sub", author="AstraVR", comments="round sine bass")
-    st["wavetables"][0] = table("Sine", [(0, SINE)])
+    js.update(preset_name="Harbor Lights Drone", author="AstraVR", comments="held pedal that slowly breathes")
+    st["wavetables"][0] = table("Drone soft-airy", [(0, SINE), (128, SOFT), (256, AIRY)])
+    st["wavetables"][1] = table("Sine", [(0, SINE)])
     st.update({
-        "osc_1_on": 1, "osc_1_level": 0.7, "osc_1_unison_voices": 1, "osc_1_destination": 0,
-        "osc_2_on": 0, "osc_3_on": 0,
-        "filter_1_on": 1, "filter_1_model": 0, "filter_1_style": 0, "filter_1_cutoff": 50, "filter_1_resonance": 0.0,
-        "env_1_attack": t4(0.12), "env_1_decay": t4(2.0), "env_1_sustain": 0.8, "env_1_release": t4(1.0),
-        "chorus_on": 0, "reverb_on": 0, "delay_on": 0, "polyphony": 2, "velocity_track": 0.2,
+        "osc_1_on": 1, "osc_1_level": 0.55, "osc_1_unison_voices": 5, "osc_1_unison_detune": 4 ** 0.5,
+        "osc_1_unison_blend": 0.7, "osc_1_stereo_spread": 1, "osc_1_random_phase": 1, "osc_1_wave_frame": 40,
+        "osc_1_destination": 0,
+        "osc_2_on": 1, "osc_2_level": 0.45, "osc_2_transpose": -12, "osc_2_unison_voices": 1, "osc_2_destination": 0,
+        "osc_3_on": 0,
+        "filter_1_on": 1, "filter_1_model": 0, "filter_1_style": 0, "filter_1_cutoff": 54, "filter_1_resonance": 0.22,
+        "filter_1_keytrack": 0,
+        "env_1_attack": t4(4.0), "env_1_attack_power": 1, "env_1_decay": t4(1.0), "env_1_sustain": 1.0,
+        "env_1_release": t4(6.0),
+        "chorus_on": 1, "chorus_dry_wet": 0.35, "chorus_feedback": 0.25, "chorus_mod_depth": 0.5,
+        "reverb_on": 1, "reverb_dry_wet": 0.5, "reverb_decay_time": float(np.log2(8.0)), "reverb_size": 1.0,
+        "reverb_high_shelf_gain": -6, "reverb_pre_low_cutoff": 20,
+        "delay_on": 0, "polyphony": 6, "velocity_track": 0.0,
+        # Slow movement, whole cycles per loop so the seam lines up.
+        "lfo_1_sync": 0, "lfo_1_frequency": hz_per_loop(2),
+        "lfo_2_sync": 0, "lfo_2_frequency": hz_per_loop(3),
+        "lfo_3_sync": 0, "lfo_3_frequency": hz_per_loop(5),
     })
-    set_mods(st, [])
+    set_mods(st, [("lfo_1", "filter_1_cutoff", 0.08, 1),
+                  ("lfo_2", "osc_1_wave_frame", 0.3, 1),
+                  ("lfo_3", "osc_2_level", 0.15, 1)])
     return js
+
+
+# The drone holds D and A under every chord, through the whole render.
+DRONE = [(38, 0.0, 0.0, 90), (45, 0.0, 0.0, 84), (50, 0.0, 0.0, 70)]
 
 
 def patch_shimmer(js):
@@ -134,7 +168,7 @@ def patch_shimmer(js):
         "env_1_attack": t4(0.004), "env_1_decay": t4(0.16), "env_1_sustain": 0.0, "env_1_release": t4(0.14),
         "env_1_decay_power": -3,
         "env_2_attack": t4(0.002), "env_2_decay": t4(0.06), "env_2_sustain": 0.0, "env_2_release": t4(0.05),
-        "delay_on": 1, "delay_style": 1, "delay_sync": 0, "delay_frequency": float(np.log2(1 / DOTTED_EIGHTH)),
+        "delay_on": 1, "delay_style": 1, "delay_sync": 0, "delay_frequency": float(np.log2(1 / ECHO_SHIMMER)),
         "delay_feedback": 0.55, "delay_dry_wet": 0.4, "delay_filter_cutoff": 88, "delay_filter_spread": 0.7,
         "reverb_on": 1, "reverb_dry_wet": 0.82, "reverb_decay_time": float(np.log2(9.0)), "reverb_size": 1.0,
         "reverb_high_shelf_gain": -2, "reverb_pre_low_cutoff": 60,
@@ -155,10 +189,10 @@ def patch_lead(js):
         "osc_2_on": 0, "osc_3_on": 0,
         "filter_1_on": 1, "filter_1_model": 0, "filter_1_style": 0, "filter_1_cutoff": 76, "filter_1_resonance": 0.1,
         "filter_1_keytrack": 0.3,
-        "env_1_attack": t4(0.09), "env_1_attack_power": 1, "env_1_decay": t4(1.4), "env_1_sustain": 0.62,
-        "env_1_release": t4(0.9), "env_1_release_power": -2,
+        "env_1_attack": t4(0.28), "env_1_attack_power": 1, "env_1_decay": t4(2.0), "env_1_sustain": 0.66,
+        "env_1_release": t4(1.6), "env_1_release_power": -2,
         "chorus_on": 1, "chorus_dry_wet": 0.25, "chorus_feedback": 0.1, "chorus_mod_depth": 0.3,
-        "delay_on": 1, "delay_style": 1, "delay_sync": 0, "delay_frequency": float(np.log2(1 / DOTTED_EIGHTH)),
+        "delay_on": 1, "delay_style": 1, "delay_sync": 0, "delay_frequency": float(np.log2(1 / ECHO_LEAD)),
         "delay_feedback": 0.3, "delay_dry_wet": 0.18, "delay_filter_cutoff": 76, "delay_filter_spread": 0.5,
         "reverb_on": 1, "reverb_dry_wet": 0.38, "reverb_decay_time": float(np.log2(4.5)), "reverb_size": 0.85,
         "reverb_high_shelf_gain": -4, "polyphony": 4, "velocity_track": 0.4,
@@ -209,13 +243,14 @@ MELODY = [  # (beat, length, note) - the lead carries the whole loop
 
 
 def score():
-    pad, sub, shimmer, lead = [], [], [], []
+    pad, shimmer, lead = [], [], []
+    loose = np.random.default_rng(23)
     for i, (bar, bass, voicing) in enumerate(CHORDS):
         end_bar = CHORDS[i + 1][0] if i + 1 < len(CHORDS) else BARS
         start, length = bar * 4.0, (end_bar - bar) * 4.0
         for k, n in enumerate(voicing):
-            pad.append((n, start + 0.03 * k, length - 0.1, 78 - 4 * k))
-        sub.append((bass + 12 if bass < 33 else bass, start, length - 0.15, 80))
+            roll = 0.22 * k + float(loose.uniform(-0.08, 0.08))  # chords roll in, unevenly
+            pad.append((n, start + roll, length - 0.1, 78 - 4 * k))
     # Shimmer: a few tiny blips per bar, an octave above the old arpeggio, placed on random
     # sixteenths (fixed seed) and left to ring in the reverb and echoes.
     rng = np.random.default_rng(11)
@@ -226,26 +261,28 @@ def score():
         for slot in sorted(rng.choice(16, size=count, replace=False)):
             n = tones[rng.integers(len(tones))]
             vel = int(rng.integers(44, 76))
-            shimmer.append((n, bar * 4.0 + slot * 0.25, 0.12, vel))
+            shimmer.append((n, bar * 4.0 + slot * 0.25 + float(rng.uniform(-0.1, 0.1)), 0.12, vel))
     for beat, length, n in MELODY:
-        lead.append((n, beat, length * 0.96, 84))
-    return {"pad": pad, "sub": sub, "shimmer": shimmer, "lead": lead}
+        lead.append((n, beat + float(loose.uniform(-0.12, 0.12)), length * 0.96, int(loose.integers(74, 88))))
+    return {"pad": pad, "drone": DRONE, "shimmer": shimmer, "lead": lead}
 
 
 # ------------------------------------------------------------------ render
 
-def render(v, base, patch_fn, notes, passes=3):
-    """Plays `notes` `passes` times back to back; returns the middle pass plus what follows it."""
+def render(v, base, patch_fn, notes, passes=3, held=False):
+    """Plays `notes` `passes` times back to back; returns the middle pass plus what follows it.
+    `held`: the notes start once and sound through every pass (a drone that never retriggers)."""
     xml, blob, i, j, js = copy.deepcopy(base)
     patch_fn(js)
     v.raw_state = json_to_state(xml, blob, i, j, js)
     pre = 6.0  # let parameter smoothing and effect buffers settle after the state load
     msgs = []
-    for p in range(passes):
+    for p in range(1 if held else passes):
         for n, beat, length, vel in notes:
-            t = pre + p * LOOP + beat * BEAT
+            t = pre + p * LOOP + when(beat)
             msgs.append(Message("note_on", note=n, velocity=vel, time=t))
-            msgs.append(Message("note_off", note=n, velocity=0, time=t + length * BEAT))
+            off = pre + passes * LOOP + 1.0 if held else pre + p * LOOP + when(beat + length)
+            msgs.append(Message("note_off", note=n, velocity=0, time=off))
     msgs.sort(key=lambda m: (m.time, m.type == "note_on"))
     v.reset()
     dur = pre + passes * LOOP
@@ -259,8 +296,8 @@ def seamless(a, n, xfade):
     so the loop wraps without a step."""
     out = a[:, :n].copy()
     after = a[:, n:n + xfade]
-    r = np.linspace(0.0, 1.0, xfade) ** 0.5
-    out[:, :xfade] = after * (1 - r) + out[:, :xfade] * r
+    th = np.linspace(0.0, np.pi / 2, xfade)  # equal power: the drone's two sides are not identical
+    out[:, :xfade] = after * np.cos(th) + out[:, :xfade] * np.sin(th)
     return out
 
 
@@ -270,17 +307,17 @@ def main():
     base = state_to_json(v.raw_state)
     parts = score()
     n = int(round(LOOP * SR))
-    xfade = int(0.25 * SR)
+    xfade = int(1.5 * SR)
     stems = {}
-    for name, fn in (("pad", patch_pad), ("sub", patch_sub), ("shimmer", patch_shimmer), ("lead", patch_lead)):
-        a, js = render(v, base, fn, parts[name])
+    for name, fn in (("pad", patch_pad), ("drone", patch_drone), ("shimmer", patch_shimmer), ("lead", patch_lead)):
+        a, js = render(v, base, fn, parts[name], held=name == "drone")
         stems[name] = seamless(a, n, xfade)
         peak = np.max(np.abs(stems[name]))
         print(f"{name}: peak {peak:.3f}, rms {np.sqrt(np.mean(stems[name] ** 2)):.4f}")
         json.dump(js, open(os.path.join(OUT, f"{js['preset_name']}.vital"), "w"))
         sf.write(os.path.join(OUT, f"stem_{name}.wav"), (stems[name] / (peak + 1e-9) * 0.8).T, SR, subtype="PCM_16")
 
-    level = {"pad": 0.55, "sub": 0.42, "shimmer": 0.5, "lead": 0.68}
+    level = {"pad": 0.5, "drone": 0.62, "shimmer": 0.5, "lead": 0.55}
     mix = sum(level[k] * stems[k] / (np.max(np.abs(stems[k])) + 1e-9) for k in stems)
     # Gentle saturation keeps chord peaks from spiking; then set the level the host expects
     # (it plays this at 0.55 with the wind under it).
