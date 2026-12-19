@@ -6,6 +6,16 @@ use alvr_common::{
 };
 use std::collections::HashMap;
 
+/// How far lasers tilt down from the controller's pose (radians, about 34°): the headset
+/// reports a grip-like pose, pointing along the handle like a sword; pointing feels right
+/// out of the controller's face instead, which also keeps nearby panels in reach.
+pub const LASER_PITCH: f32 = 0.6;
+
+/// The pose lasers point along, for a controller pose.
+pub fn aim(p: Pose) -> Pose {
+    Pose { orientation: p.orientation * Quat::from_rotation_x(-LASER_PITCH), position: p.position }
+}
+
 // ---------------------------------------------------------------- input
 
 /// Edge-detected Touch controller state, built from ALVR's button map.
@@ -17,6 +27,7 @@ pub struct HandInput {
     pub secondary_pressed: bool, // B / Y
     pub menu_pressed: bool,      // left menu button
     pub stick_y: f32,
+    pub stick_x: f32,
 }
 
 #[derive(Default)]
@@ -38,6 +49,7 @@ impl InputTracker {
                 secondary_pressed: rose(*LEFT_Y_CLICK_ID, 0.5),
                 menu_pressed: rose(*LEFT_MENU_CLICK_ID, 0.5),
                 stick_y: get(*LEFT_THUMBSTICK_Y_ID),
+                stick_x: get(*LEFT_THUMBSTICK_X_ID),
             },
             HandInput {
                 trigger: get(*RIGHT_TRIGGER_VALUE_ID),
@@ -46,6 +58,7 @@ impl InputTracker {
                 secondary_pressed: rose(*RIGHT_B_CLICK_ID, 0.5),
                 menu_pressed: rose(*RIGHT_SYSTEM_CLICK_ID, 0.5),
                 stick_y: get(*RIGHT_THUMBSTICK_Y_ID),
+                stick_x: get(*RIGHT_THUMBSTICK_X_ID),
             },
         ];
         self.prev = buttons.clone();
@@ -54,6 +67,17 @@ impl InputTracker {
 }
 
 // ---------------------------------------------------------------- scene + panel
+
+/// The rotation of a panel at `pos` whose front (+Z) faces `eye`, with its top edge kept
+/// level: a yaw towards the eye, then a pitch towards it.
+pub fn facing(pos: Vec3, eye: Vec3) -> Quat {
+    let d = eye - pos;
+    let yaw = f32::atan2(d.x, d.z);
+    let level = (d.x * d.x + d.z * d.z).sqrt().max(1e-4);
+    // Positive when the eye is above: the panel leans back to look up at it.
+    let pitch = f32::atan2(d.y, level).clamp(-1.4, 1.4);
+    Quat::from_rotation_y(yaw) * Quat::from_rotation_x(-pitch)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Scene {
@@ -155,22 +179,24 @@ impl Panel {
         best
     }
 
-    /// Places the panel `distance` m in front of the head, level, facing it, slightly low.
+    /// Places the panel `distance` m in front of the head, slightly low, facing it.
     pub fn recenter(&mut self, head: &Pose, distance: f32) {
         let fwd = head.orientation * Vec3::NEG_Z;
         let yaw = f32::atan2(-fwd.x, -fwd.z);
-        let rot = Quat::from_rotation_y(yaw);
-        let pos = head.position + rot * Vec3::new(0.0, -0.12 * distance, -distance);
-        // Tilt back a little so the panel faces the eyes.
-        self.pose = Mat4::from_rotation_translation(rot * Quat::from_rotation_x(0.06), pos);
+        let pos = head.position + Quat::from_rotation_y(yaw) * Vec3::new(0.0, -0.12 * distance, -distance);
+        self.pose = Mat4::from_rotation_translation(facing(pos, head.position), pos);
     }
 
-    /// Puts the panel so that `local` (a point in panel space) lands on `target`, with the
-    /// panel upright and turned to face `eye`.
+    /// Puts the panel so that `local` (a point in panel space) lands on `target`, facing
+    /// `eye`: turned towards it, and tipped up or down as the panel goes below or above it,
+    /// so it never turns edge-on however high or low it is placed.
     pub fn place_grabbed(&mut self, target: Vec3, local: Vec3, eye: Vec3) {
-        let to_eye = eye - target;
-        let yaw = f32::atan2(to_eye.x, to_eye.z);
-        let rot = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(0.06);
+        // Two passes: the facing depends on where the panel's center ends up.
+        let mut rot = facing(target, eye);
+        for _ in 0..2 {
+            let center = target - rot * local;
+            rot = facing(center, eye);
+        }
         let pos = target - rot * local;
         self.pose = Mat4::from_rotation_translation(rot, pos);
     }

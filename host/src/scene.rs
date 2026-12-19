@@ -9,7 +9,7 @@ use alvr_common::{
 };
 use glow::HasContext;
 use ndk::asset::AssetManager;
-use std::ffi::CString;
+use std::{ffi::CString, sync::mpsc};
 
 pub fn read_asset(assets: &AssetManager, path: &str) -> Result<Vec<u8>> {
     let c = CString::new(path)?;
@@ -24,7 +24,11 @@ struct Primitive {
 }
 
 struct Material {
-    texture: glow::Texture,
+    /// None while the textures are unloaded (an OpenXR app has the view).
+    texture: Option<glow::Texture>,
+    /// Index into the scene's images, and the sampler's wrap modes.
+    image: usize,
+    wrap: (u32, u32),
     blend: bool,
     color: [f32; 4],
 }
@@ -59,6 +63,11 @@ pub struct Scene {
     roots: Vec<usize>,
     channels: Vec<Channel>,
     duration: f32,
+    /// The texture files, for loading them again after `unload`.
+    dir: String,
+    image_uris: Vec<String>,
+    /// Images being decoded again on a worker thread, uploaded as they arrive.
+    pending: Option<mpsc::Receiver<(usize, image::RgbaImage)>>,
 }
 
 const VS: &str = r#"#version 300 es
@@ -121,6 +130,7 @@ impl Scene {
 
         // Textures: decode each image once, upload as sRGB with mipmaps.
         let mut images = Vec::new();
+        let mut image_uris = Vec::new();
         for img in doc.images() {
             let gltf::image::Source::Uri { uri, .. } = img.source() else {
                 return Err(anyhow!("embedded images are not supported"));
@@ -128,44 +138,26 @@ impl Scene {
             let bytes = read_asset(assets, &format!("{dir}/{uri}"))?;
             let rgba = image::load_from_memory(&bytes).with_context(|| uri.to_string())?.to_rgba8();
             images.push(rgba);
+            image_uris.push(uri.to_string());
         }
         let mut materials = Vec::new();
         for m in doc.materials() {
             let pbr = m.pbr_metallic_roughness();
             let tex_info = pbr.base_color_texture().ok_or_else(|| anyhow!("untextured material"))?;
             let tex = tex_info.texture();
-            let img = &images[tex.source().index()];
+            let image = tex.source().index();
             let sampler = tex.sampler();
             let wrap = |w: gltf::texture::WrappingMode| match w {
                 gltf::texture::WrappingMode::ClampToEdge => glow::CLAMP_TO_EDGE,
                 gltf::texture::WrappingMode::MirroredRepeat => glow::MIRRORED_REPEAT,
                 gltf::texture::WrappingMode::Repeat => glow::REPEAT,
             };
-            let texture = unsafe {
-                let t = gl.create_texture().map_err(|e| anyhow!(e))?;
-                gl.bind_texture(glow::TEXTURE_2D, Some(t));
-                gl.tex_image_2d(
-                    glow::TEXTURE_2D,
-                    0,
-                    glow::SRGB8_ALPHA8 as i32,
-                    img.width() as i32,
-                    img.height() as i32,
-                    0,
-                    glow::RGBA,
-                    glow::UNSIGNED_BYTE,
-                    glow::PixelUnpackData::Slice(Some(img.as_raw())),
-                );
-                gl.generate_mipmap(glow::TEXTURE_2D);
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, wrap(sampler.wrap_s()) as i32);
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap(sampler.wrap_t()) as i32);
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32);
-                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-                // 0x84FE = TEXTURE_MAX_ANISOTROPY_EXT; Adreno supports it and the floor needs it.
-                gl.tex_parameter_f32(glow::TEXTURE_2D, 0x84FE, 8.0);
-                t
-            };
+            let wrap = (wrap(sampler.wrap_s()), wrap(sampler.wrap_t()));
+            let texture = Some(upload(gl, &images[image], wrap)?);
             materials.push(Material {
                 texture,
+                image,
+                wrap,
                 blend: m.alpha_mode() == gltf::material::AlphaMode::Blend,
                 color: pbr.base_color_factor(),
             });
@@ -261,7 +253,90 @@ impl Scene {
             duration
         );
 
-        Ok(Self { program, u_mvp, u_color, meshes, materials, nodes, roots, channels, duration })
+        Ok(Self {
+            program,
+            u_mvp,
+            u_color,
+            meshes,
+            materials,
+            nodes,
+            roots,
+            channels,
+            duration,
+            dir: dir.to_string(),
+            image_uris,
+            pending: None,
+        })
+    }
+
+    /// Every texture is on the GPU: the scene can be drawn.
+    pub fn ready(&self) -> bool {
+        self.materials.iter().all(|m| m.texture.is_some())
+    }
+
+    /// Frees the textures (most of the scene's memory) for an app that has the view.
+    pub fn unload(&mut self, gl: &glow::Context) {
+        self.pending = None;
+        let mut freed = 0;
+        for m in &mut self.materials {
+            if let Some(t) = m.texture.take() {
+                unsafe { gl.delete_texture(t) };
+                freed += 1;
+            }
+        }
+        if freed > 0 {
+            log::info!("environment unloaded ({freed} textures freed)");
+        }
+    }
+
+    /// Brings the textures back: decodes them on a worker thread, then uploads one image per
+    /// call so the headset's frames keep coming. Call every frame until `ready`.
+    pub fn reload(&mut self, gl: &glow::Context, assets: &AssetManager) {
+        if self.ready() {
+            return;
+        }
+        let Some(rx) = &self.pending else {
+            // Reading the files is quick; decoding them is the slow part.
+            let mut files = Vec::new();
+            for (i, uri) in self.image_uris.iter().enumerate() {
+                match read_asset(assets, &format!("{}/{uri}", self.dir)) {
+                    Ok(b) => files.push((i, uri.clone(), b)),
+                    Err(e) => log::warn!("environment: {e:#}"),
+                }
+            }
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                for (i, uri, bytes) in files {
+                    match image::load_from_memory(&bytes) {
+                        Ok(img) => {
+                            if tx.send((i, img.to_rgba8())).is_err() {
+                                return; // unloaded again meanwhile
+                            }
+                        }
+                        Err(e) => log::warn!("environment: {uri}: {e}"),
+                    }
+                }
+            });
+            self.pending = Some(rx);
+            return;
+        };
+        match rx.try_recv() {
+            Ok((i, img)) => {
+                for m in self.materials.iter_mut().filter(|m| m.image == i && m.texture.is_none()) {
+                    match upload(gl, &img, m.wrap) {
+                        Ok(t) => m.texture = Some(t),
+                        Err(e) => log::warn!("environment: {e:#}"),
+                    }
+                }
+                if self.ready() {
+                    self.pending = None;
+                    log::info!("environment loaded again");
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            // The worker finished without every image (a decode failed): try again.
+            Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
+        }
     }
 
     fn animated_nodes(&self, time: f32) -> Vec<Node> {
@@ -289,6 +364,9 @@ impl Scene {
 
     /// Draws the scene for one view. The caller sets the viewport and framebuffer.
     pub fn draw(&self, gl: &glow::Context, view_proj: Mat4, time: f32) {
+        if !self.ready() {
+            return;
+        }
         let nodes = self.animated_nodes(time);
         // Flatten the hierarchy in traversal order.
         let mut draws: Vec<(Mat4, usize)> = Vec::new();
@@ -332,7 +410,7 @@ impl Scene {
                             continue;
                         }
                         gl.uniform_4_f32_slice(Some(&self.u_color), &mat.color);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(mat.texture));
+                        gl.bind_texture(glow::TEXTURE_2D, mat.texture);
                         gl.bind_vertex_array(Some(p.vao));
                         gl.draw_elements(glow::TRIANGLES, p.count, glow::UNSIGNED_INT, 0);
                     }
@@ -341,6 +419,33 @@ impl Scene {
             gl.disable(glow::BLEND);
             gl.bind_vertex_array(None);
         }
+    }
+}
+
+/// Uploads an image as an sRGB texture with mipmaps.
+fn upload(gl: &glow::Context, img: &image::RgbaImage, wrap: (u32, u32)) -> Result<glow::Texture> {
+    unsafe {
+        let t = gl.create_texture().map_err(|e| anyhow!(e))?;
+        gl.bind_texture(glow::TEXTURE_2D, Some(t));
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::SRGB8_ALPHA8 as i32,
+            img.width() as i32,
+            img.height() as i32,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(img.as_raw())),
+        );
+        gl.generate_mipmap(glow::TEXTURE_2D);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, wrap.0 as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap.1 as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+        // 0x84FE = TEXTURE_MAX_ANISOTROPY_EXT; Adreno supports it and the floor needs it.
+        gl.tex_parameter_f32(glow::TEXTURE_2D, 0x84FE, 8.0);
+        Ok(t)
     }
 }
 

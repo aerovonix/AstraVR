@@ -290,6 +290,21 @@ index 394132d..b35291a 100644
  const PLATFORM_TOOLS_OS: &str = "linux";
  #[cfg(target_os = "macos")]
  const PLATFORM_TOOLS_OS: &str = "darwin";
+diff --git a/alvr/client_core/src/storage.rs b/alvr/client_core/src/storage.rs
+index 65455b3..ad81d29 100644
+--- a/alvr/client_core/src/storage.rs
++++ b/alvr/client_core/src/storage.rs
+@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
+ use std::{fs, path::PathBuf};
+ 
+ fn config_path() -> PathBuf {
++    // AstraVR: lets a test client keep its identity somewhere other than the user's profile.
++    if let Some(p) = std::env::var_os("ALVR_CLIENT_CONFIG") {
++        return PathBuf::from(p);
++    }
+     app_dirs2::app_root(
+         AppDataType::UserConfig,
+         &AppInfo {
 diff --git a/alvr/server_core/Cargo.toml b/alvr/server_core/Cargo.toml
 index 554dcb4..0306683 100644
 --- a/alvr/server_core/Cargo.toml
@@ -304,7 +319,7 @@ index 554dcb4..0306683 100644
  tokio = { version = "1", features = [
      "rt-multi-thread",
 diff --git a/alvr/server_core/src/connection.rs b/alvr/server_core/src/connection.rs
-index 3144dfe..16c2116 100644
+index 3144dfe..854fa3f 100644
 --- a/alvr/server_core/src/connection.rs
 +++ b/alvr/server_core/src/connection.rs
 @@ -577,6 +577,18 @@ fn connection_pipeline(
@@ -378,11 +393,51 @@ index 3144dfe..16c2116 100644
                  {
                      let device = match alvr_audio::AudioDevice::new_output(config.device.as_ref()) {
                          Ok(data) => data,
+@@ -977,7 +1007,7 @@ fn connection_pipeline(
+ 
+     let microphone_thread =
+         if let Switch::Enabled(config) = initial_settings.audio.microphone.clone() {
+-            #[cfg(not(target_os = "linux"))]
++            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+             #[allow(unused_variables)]
+             let (sink, source) =
+                 alvr_audio::AudioDevice::new_virtual_microphone_pair(config.devices).to_con()?;
+@@ -997,7 +1027,29 @@ fn connection_pipeline(
+ 
+             let client_hostname = client_hostname.clone();
+             thread::spawn(move || {
+-                #[cfg(not(target_os = "linux"))]
++                // AstraVR: an Android host has no virtual microphone device; the headset's mic
++                // goes to whatever the host registered (see crate::set_microphone_sink).
++                #[cfg(target_os = "android")]
++                {
++                    let _ = &config;
++                    let rate = streaming_caps.microphone_sample_rate;
++                    while is_streaming(&client_hostname) {
++                        let data = match microphone_receiver.recv(std::time::Duration::from_millis(500)) {
++                            Ok(data) => data,
++                            Err(ConnectionError::TryAgain(_)) => continue,
++                            Err(ConnectionError::Other(_)) => break,
++                        };
++                        let Ok((_, packet)) = data.get() else { continue };
++                        let samples: Vec<i16> =
++                            packet.chunks_exact(2).map(|c| i16::from_ne_bytes([c[0], c[1]])).collect();
++                        if let Some(sink) = crate::MICROPHONE_SINK.lock().as_mut() {
++                            sink(rate, &samples);
++                        }
++                    }
++                    return;
++                }
++                #[cfg_attr(target_os = "android", allow(unreachable_code))]
++                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                 alvr_common::show_err(alvr_audio::play_audio_loop(
+                     {
+                         let client_hostname = client_hostname.clone();
 diff --git a/alvr/server_core/src/lib.rs b/alvr/server_core/src/lib.rs
-index a102320..dc514bb 100644
+index a102320..27d1a71 100644
 --- a/alvr/server_core/src/lib.rs
 +++ b/alvr/server_core/src/lib.rs
-@@ -161,6 +161,105 @@ pub fn settings() -> Settings {
+@@ -161,6 +161,118 @@ pub fn settings() -> Settings {
      SESSION_MANAGER.read().settings().clone()
  }
  
@@ -467,6 +522,19 @@ index a102320..dc514bb 100644
 +    }
 +}
 +
++/// AstraVR: receives the headset microphone (sample rate, mono i16 samples) while a client
++/// streams with the microphone enabled.
++#[cfg(target_os = "android")]
++pub type MicrophoneSink = Box<dyn FnMut(u32, &[i16]) + Send>;
++
++#[cfg(target_os = "android")]
++pub(crate) static MICROPHONE_SINK: Mutex<Option<MicrophoneSink>> = Mutex::new(None);
++
++#[cfg(target_os = "android")]
++pub fn set_microphone_sink(sink: Option<MicrophoneSink>) {
++    *MICROPHONE_SINK.lock() = sink;
++}
++
 +pub fn disconnect_clients() {
 +    let mut sm = SESSION_MANAGER.write();
 +    let streaming: Vec<String> = sm
@@ -488,7 +556,7 @@ index a102320..dc514bb 100644
  pub fn registered_button_set() -> HashSet<u64> {
      let session_manager = SESSION_MANAGER.read();
      if let Switch::Enabled(input_mapping) = &session_manager.settings().headset.controllers {
-@@ -333,13 +432,18 @@ impl ServerCoreContext {
+@@ -333,13 +445,18 @@ impl ServerCoreContext {
                  .and_then(|c| c.haptics.as_option().cloned())
          };
  

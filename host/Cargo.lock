@@ -377,6 +377,7 @@ dependencies = [
  "alvr_session",
  "android-activity",
  "android_logger",
+ "astravr_xrproto",
  "egui",
  "egui_glow",
  "glow",
@@ -389,6 +390,13 @@ dependencies = [
  "log",
  "ndk 0.9.0",
  "serde_json",
+]
+
+[[package]]
+name = "astravr_xrproto"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

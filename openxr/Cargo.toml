@@ -1,0 +1,28 @@
+[package]
+name = "astravr_openxr"
+version = "0.1.0"
+edition = "2021"
+description = "AstraVR's OpenXR runtime: loaded into OpenXR apps on the tablet, it sends their frames to AstraVR, which streams them to the headset"
+license = "MIT"
+
+# Standalone crate: it is loaded into other apps' processes, so it stays small and separate
+# from the host.
+[workspace]
+
+[lib]
+name = "astravr_openxr"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+openxr-sys = { git = "https://github.com/Ralith/openxrs", rev = "9270509d23dc774b43a8b7289e8adf69fcac6828" }
+astravr_xrproto = { path = "../xrproto" }
+jni = "=0.21.1"
+android_logger = "=0.14.1"
+log = "0.4"
+libc = "0.2"
+
+[profile.release]
+debug = 1
+lto = "thin"
+# Unwinding, not abort: a bug here must fail the OpenXR call, not kill the app that loaded us.

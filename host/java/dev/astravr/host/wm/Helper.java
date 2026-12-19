@@ -54,7 +54,7 @@ public final class Helper {
     static final String PKG = "dev.astravr.host";
     static final String AUTHORITY = "dev.astravr.host.wm";
     static final int OPEN = 1, TOUCH = 2, SCROLL = 3, KEY = 4, CLOSE = 5, RESIZE = 6, PING = 7,
-            AUDIO_START = 8, AUDIO_STOP = 9, TEXT = 10;
+            AUDIO_START = 8, AUDIO_STOP = 9, TEXT = 10, LAUNCH = 11;
     static final int RATE = 48000;
 
     // DisplayManager.VIRTUAL_DISPLAY_FLAG_*
@@ -90,7 +90,7 @@ public final class Helper {
         dm = dc.newInstance(ctx);
         initInput();
         if (args.length > 0 && args[0].equals("tone")) {
-            Audio.tone();
+            Audio.tone(args.length > 1 && args[1].equals("voice") ? AudioAttributes.USAGE_VOICE_COMMUNICATION : AudioAttributes.USAGE_MEDIA);
             return;
         }
         if (args.length > 0 && args[0].equals("audiotest")) {
@@ -207,6 +207,12 @@ public final class Helper {
                     case KEY: key(data.readInt(), data.readInt()); return true;
                     case TEXT: text(data.readInt(), data.readString()); return true;
                     case CLOSE: close(data.readInt()); return true;
+                    case LAUNCH: {
+                        int display = data.readInt();
+                        String pkg = data.readString(), act = data.readString();
+                        new Thread(() -> launch(display, pkg, act)).start();
+                        return true;
+                    }
                     case RESIZE: {
                         int id = data.readInt(), w = data.readInt(), h = data.readInt(), dpi = data.readInt();
                         Win win;
@@ -378,10 +384,24 @@ public final class Helper {
 
     /**
      * App audio for the headset: an audio policy (as the shell user, which holds
-     * MODIFY_AUDIO_ROUTING) loops media and game playback back to us instead of the tablet
-     * speakers. The PCM (48 kHz stereo s16) goes to AstraVR over a localhost socket.
+     * MODIFY_AUDIO_ROUTING and CAPTURE_VOICE_COMMUNICATION_OUTPUT) loops playback back to us
+     * instead of the tablet speakers: media and games, and also calls, ringtones,
+     * notifications and alarms, which someone in VR would otherwise hear (or miss) from a
+     * tablet across the room. The PCM (48 kHz stereo s16) goes to AstraVR over a localhost
+     * socket.
      */
     static final class Audio {
+        /** What the headset hears. */
+        static final int[] ALL_USAGES = {
+            AudioAttributes.USAGE_MEDIA, AudioAttributes.USAGE_GAME, AudioAttributes.USAGE_UNKNOWN,
+            AudioAttributes.USAGE_VOICE_COMMUNICATION, AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING,
+            AudioAttributes.USAGE_NOTIFICATION_RINGTONE, AudioAttributes.USAGE_NOTIFICATION,
+            AudioAttributes.USAGE_NOTIFICATION_EVENT, AudioAttributes.USAGE_ALARM,
+            AudioAttributes.USAGE_ASSISTANT, AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE,
+        };
+        /** If the system refuses the wider set: what worked before. */
+        static final int[] MEDIA_USAGES = {AudioAttributes.USAGE_MEDIA, AudioAttributes.USAGE_GAME, AudioAttributes.USAGE_UNKNOWN};
+
         static Object policy;
         static AudioRecord record;
         static Thread thread;
@@ -390,10 +410,19 @@ public final class Helper {
         static synchronized void start(int port, String token) {
             stop();
             try {
-                record = capture();
-                if (record == null) throw new IllegalStateException("no AudioRecord sink");
+                record = capture(ALL_USAGES);
             } catch (Throwable t) {
-                log("audio capture unavailable: " + t);
+                log("audio capture of calls and alerts refused (" + t + "); media only");
+                stop();
+                try {
+                    record = capture(MEDIA_USAGES);
+                } catch (Throwable t2) {
+                    log("audio capture unavailable: " + t2);
+                    return;
+                }
+            }
+            if (record == null) {
+                log("audio capture unavailable: no AudioRecord sink");
                 return;
             }
             running = true;
@@ -447,7 +476,7 @@ public final class Helper {
             }
         }
 
-        static AudioRecord capture() throws Exception {
+        static AudioRecord capture(int[] usages) throws Exception {
             Class<?> ruleC = Class.forName("android.media.audiopolicy.AudioMixingRule");
             Class<?> ruleB = Class.forName("android.media.audiopolicy.AudioMixingRule$Builder");
             Class<?> mixC = Class.forName("android.media.audiopolicy.AudioMix");
@@ -459,7 +488,7 @@ public final class Helper {
             ruleB.getMethod("setTargetMixRole", int.class).invoke(rb, ruleC.getField("MIX_ROLE_PLAYERS").getInt(null));
             int matchUsage = ruleC.getField("RULE_MATCH_ATTRIBUTE_USAGE").getInt(null);
             Method addRule = ruleB.getMethod("addMixRule", int.class, Object.class);
-            for (int usage : new int[]{AudioAttributes.USAGE_MEDIA, AudioAttributes.USAGE_GAME, AudioAttributes.USAGE_UNKNOWN}) {
+            for (int usage : usages) {
                 addRule.invoke(rb, matchUsage, new AudioAttributes.Builder().setUsage(usage).build());
             }
             Object rule = ruleB.getMethod("build").invoke(rb);
@@ -483,8 +512,8 @@ public final class Helper {
             return (AudioRecord) polC.getMethod("createAudioRecordSink", mixC).invoke(pol, mix);
         }
 
-        /** Plays a short two-note chime as media (to test routing to the headset). */
-        static void tone() throws Exception {
+        /** Plays a short two-note chime with this usage (to test routing to the headset). */
+        static void tone(int usage) throws Exception {
             int frames = RATE * 3 / 2;
             short[] pcm = new short[frames * 2];
             for (int i = 0; i < frames; i++) {
@@ -495,7 +524,7 @@ public final class Helper {
                 pcm[2 * i + 1] = v;
             }
             AudioTrack track = new AudioTrack.Builder()
-                    .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+                    .setAudioAttributes(new AudioAttributes.Builder().setUsage(usage).build())
                     .setAudioFormat(new AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                             .setSampleRate(RATE).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
                     .setTransferMode(AudioTrack.MODE_STATIC).setBufferSizeInBytes(pcm.length * 2).build();
@@ -508,7 +537,7 @@ public final class Helper {
 
         /** Plays a 440 Hz tone as media and reports how loud the capture is. */
         static void selftest() throws Exception {
-            AudioRecord rec = capture();
+            AudioRecord rec = capture(ALL_USAGES);
             rec.startRecording();
             int frames = RATE / 2;
             short[] tone = new short[frames * 2];

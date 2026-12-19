@@ -1,6 +1,6 @@
 //! Rendering: stereo eye buffers for the stream, plus the tablet screen (preview and spectator view).
 
-use crate::{egl::Egl, launcher, math, models, scene, ui, windows::WindowDraw};
+use crate::{egl::Egl, launcher, math, models, scene, ui, windows::WindowDraw, xr};
 use std::sync::Arc;
 use alvr_common::{
     anyhow::{anyhow, Result},
@@ -17,6 +17,8 @@ pub struct StereoFrame {
     pub eyes: [Pose; 2],
     pub fovs: [Fov; 2],
     pub hands: [Option<Pose>; 2],
+    /// An OpenXR app's layers: drawn instead of AstraVR's environment.
+    pub xr: Vec<crate::xr::Layer>,
     pub ui: UiFrame,
 }
 
@@ -87,6 +89,24 @@ impl EyeTarget {
             }
             Ok(Self { width, height, msaa_fb, msaa_color, msaa_depth, resolve_fb, texture })
         }
+    }
+
+    /// The left eye as it was last rendered, as a PNG (a test hook: see "shot" in lib.rs).
+    pub fn save_left_eye(&self, gl: &glow::Context, path: &std::path::Path) -> Result<()> {
+        let (w, h) = (self.width / 2, self.height);
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        unsafe {
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.resolve_fb));
+            gl.read_pixels(0, 0, w, h, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
+            gl.bind_framebuffer(glow::READ_FRAMEBUFFER, None);
+        }
+        // GL rows run bottom-up.
+        let row = (w * 4) as usize;
+        let flipped: Vec<u8> = px.chunks(row).rev().flatten().copied().collect();
+        let img = image::RgbaImage::from_raw(w as u32, h as u32, flipped).ok_or_else(|| anyhow!("bad size"))?;
+        let small = image::imageops::resize(&img, w as u32 / 2, h as u32 / 2, image::imageops::FilterType::Triangle);
+        small.save(path).map_err(|e| anyhow!(e))?;
+        Ok(())
     }
 
     pub fn destroy(self, gl: &glow::Context) {
@@ -263,6 +283,43 @@ void main() {
 }
 "#;
 
+// OpenXR app layers: a textured unit square placed by the model matrix. Swapchain images
+// are GL textures (v up), sampled at the layer's sub-rectangle.
+const LAYER_VS: &str = r#"#version 300 es
+uniform mat4 u_mvp;
+uniform vec4 u_uv;
+out highp vec2 v_uv;
+void main() {
+    vec2 p = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+    v_uv = u_uv.xy + p * u_uv.zw;
+    gl_Position = u_mvp * vec4(p, 0.0, 1.0);
+}
+"#;
+// u_mode: 0 opaque, 1 premultiplied alpha, 2 straight alpha. Output is linear and
+// premultiplied, for the sRGB eye buffer.
+const LAYER_FS: &str = r#"#version 300 es
+precision mediump float;
+in highp vec2 v_uv;
+uniform sampler2D u_tex;
+uniform float u_srgb;
+uniform float u_mode;
+out vec4 o_color;
+vec3 to_linear(vec3 c) {
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));
+}
+void main() {
+    vec4 c = texture(u_tex, v_uv);
+    vec3 rgb = u_srgb > 0.5 ? to_linear(c.rgb) : c.rgb;
+    if (u_mode < 0.5) {
+        o_color = vec4(rgb, 1.0);
+    } else if (u_mode < 1.5) {
+        o_color = vec4(rgb, c.a);
+    } else {
+        o_color = vec4(rgb * c.a, c.a);
+    }
+}
+"#;
+
 pub struct Mesh {
     vao: glow::VertexArray,
     count: i32,
@@ -323,6 +380,9 @@ pub struct Gfx {
     app_texel: glow::UniformLocation,
     app_ready: glow::UniformLocation,
     app_curve: [glow::UniformLocation; 3],
+    layer: glow::Program,
+    /// u_mvp, u_uv, u_srgb, u_mode
+    layer_u: [glow::UniformLocation; 4],
     panel_tex: glow::Texture,
     panel_fb: glow::Framebuffer,
     egui: egui_glow::Painter,
@@ -350,6 +410,7 @@ impl Gfx {
         let panel = scene::compile(&gl, PANEL_VS, PANEL_FS)?;
         let app_vs = APP_VS.replacen("#version 300 es", &format!("#version 300 es\n#define COLUMNS {APP_COLUMNS}"), 1);
         let app = scene::compile(&gl, &app_vs, APP_FS)?;
+        let layer = scene::compile(&gl, LAYER_VS, LAYER_FS)?;
         let controller_body = [
             Mesh::upload(&gl, &models::controller_body(-1.0))?,
             Mesh::upload(&gl, &models::controller_body(1.0))?,
@@ -367,6 +428,7 @@ impl Gfx {
             let app_texel = u(app, "u_texel")?;
             let app_ready = u(app, "u_ready")?;
             let app_curve = [u(app, "u_arc")?, u(app, "u_rw")?, u(app, "u_r")?];
+            let layer_u = [u(layer, "u_mvp")?, u(layer, "u_uv")?, u(layer, "u_srgb")?, u(layer, "u_mode")?];
 
             // Panel texture: egui renders into it, then it is mipmapped because the panel is
             // minified at reading distance.
@@ -416,8 +478,18 @@ impl Gfx {
                 spectator: None,
                 screen: (0, 0),
                 mesh, mesh_vp, mesh_model, mesh_color, mesh_emit, controller_body, sphere,
-                panel, panel_mvp, app, app_mvp, app_texel, app_ready, app_curve, panel_tex, panel_fb, egui, thumb: None, grid, renderer,
+                panel, panel_mvp, app, app_mvp, app_texel, app_ready, app_curve, layer, layer_u, panel_tex, panel_fb, egui, thumb: None, grid, renderer,
             })
+        }
+    }
+
+    /// Keeps the Harbor's textures on the GPU only while they can be seen: an OpenXR app
+    /// that has the view gets the memory, and the scene comes back after it.
+    pub fn set_environment(&mut self, wanted: bool, assets: &AssetManager) {
+        if wanted {
+            self.scene.reload(&self.gl, assets);
+        } else {
+            self.scene.unload(&self.gl);
         }
     }
 
@@ -476,20 +548,63 @@ impl Gfx {
     /// Renders both eyes side by side into `target` (left half, right half).
     pub fn render_stereo(&self, target: &EyeTarget, frame: &StereoFrame, time: f32) {
         let gl = &self.gl;
-        let grid = frame.ui.scene == ui::Scene::Grid;
+        let grid = frame.ui.scene == ui::Scene::Grid && frame.xr.is_empty();
         target.begin_with(gl, if grid { [0.004, 0.005, 0.02] } else { [0.0; 3] });
         let half = target.width / 2;
         for eye in 0..2 {
             unsafe { gl.viewport(eye as i32 * half, 0, half, target.height) };
             let vp = math::projection(&frame.fovs[eye], 0.05, 2000.0) * math::eye_view(&frame.head, &frame.eyes[eye]);
-            if grid {
-                self.draw_grid(vp);
-            } else {
-                self.scene.draw(gl, vp, time);
-            }
+            self.draw_world(vp, frame, 1 << eye, time);
             self.draw_overlay(vp, frame);
         }
         target.resolve(gl);
+    }
+
+    /// What is around the user: an OpenXR app's layers (as seen by `eye`, 1 left, 2 right),
+    /// or AstraVR's own environment.
+    fn draw_world(&self, vp: Mat4, frame: &StereoFrame, eye: u8, time: f32) {
+        if !frame.xr.is_empty() {
+            self.draw_xr(vp, &frame.xr, eye);
+        } else if frame.ui.scene == ui::Scene::Grid {
+            self.draw_grid(vp);
+        } else {
+            self.scene.draw(&self.gl, vp, time);
+        }
+    }
+
+    fn draw_xr(&self, vp: Mat4, layers: &[xr::Layer], eye: u8) {
+        let gl = &self.gl;
+        unsafe {
+            // Layers are composited in order, back to front, as OpenXR specifies.
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.use_program(Some(self.layer));
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_vertex_array(Some(self.blit_vao));
+            for l in layers.iter().filter(|l| l.eyes & eye != 0) {
+                let mode = match l.blend {
+                    xr::Blend::Opaque => {
+                        gl.disable(glow::BLEND);
+                        0.0
+                    }
+                    b => {
+                        gl.enable(glow::BLEND);
+                        gl.blend_func_separate(glow::ONE, glow::ONE_MINUS_SRC_ALPHA, glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                        if b == xr::Blend::Premultiplied { 1.0 } else { 2.0 }
+                    }
+                };
+                gl.uniform_matrix_4_f32_slice(Some(&self.layer_u[0]), false, &(vp * l.model).to_cols_array());
+                gl.uniform_4_f32_slice(Some(&self.layer_u[1]), &l.uv);
+                gl.uniform_1_f32(Some(&self.layer_u[2]), if l.srgb { 1.0 } else { 0.0 });
+                gl.uniform_1_f32(Some(&self.layer_u[3]), mode);
+                gl.bind_texture(glow::TEXTURE_2D, Some(l.texture));
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            }
+            gl.disable(glow::BLEND);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_vertex_array(None);
+            gl.enable(glow::DEPTH_TEST);
+        }
     }
 
     fn draw_grid(&self, vp: Mat4) {
@@ -583,8 +698,10 @@ impl Gfx {
                 gl.disable(glow::BLEND);
             }
         }
+        // The launcher is the system layer: always over app windows and the keyboard.
         if let Some(model) = ui.panel {
             unsafe {
+                gl.disable(glow::DEPTH_TEST);
                 gl.enable(glow::BLEND);
                 gl.blend_func_separate(glow::ONE, glow::ONE_MINUS_SRC_ALPHA, glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
                 gl.use_program(Some(self.panel));
@@ -594,6 +711,7 @@ impl Gfx {
                 gl.bind_vertex_array(Some(self.blit_vao));
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
                 gl.disable(glow::BLEND);
+                gl.enable(glow::DEPTH_TEST);
             }
         }
         unsafe {
@@ -699,18 +817,14 @@ impl Gfx {
         };
         self.spectator = Some(cam);
         let target = self.preview.as_ref().unwrap();
-        let grid = frame.ui.scene == ui::Scene::Grid;
+        let grid = frame.ui.scene == ui::Scene::Grid && frame.xr.is_empty();
         target.begin_with(&self.gl, if grid { [0.004, 0.005, 0.02] } else { [0.0; 3] });
         unsafe { self.gl.viewport(0, 0, w, h) };
         let aspect = w as f32 / h as f32;
         let vfov = if aspect > 1.0 { 62f32 } else { 90f32 };
         let proj = Mat4::perspective_rh_gl(vfov.to_radians(), aspect, 0.05, 2000.0);
         let vp = proj * math::pose_matrix(&cam).inverse();
-        if grid {
-            self.draw_grid(vp);
-        } else {
-            self.scene.draw(&self.gl, vp, time);
-        }
+        self.draw_world(vp, frame, 1, time);
         self.draw_overlay(vp, frame);
         if let Some(r) = tablet_panel {
             self.draw_tablet_panel(r, w, h);

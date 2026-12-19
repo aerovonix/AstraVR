@@ -16,6 +16,7 @@ alvr_common = { path = "../third_party/ALVR/alvr/common" }
 alvr_session = { path = "../third_party/ALVR/alvr/session" }
 alvr_packets = { path = "../third_party/ALVR/alvr/packets" }
 alvr_filesystem = { path = "../third_party/ALVR/alvr/filesystem" }
+astravr_xrproto = { path = "../xrproto" }
 
 android-activity = { version = "0.6", features = ["native-activity"] }
 ndk = { version = "0.9", features = ["media", "api-level-31"] }

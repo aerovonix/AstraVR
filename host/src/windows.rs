@@ -8,8 +8,10 @@
 
 use crate::audio::Sfx;
 use crate::{
-    launcher::{self, BarPart, KeyAction, KeyboardState},
-    models, ui,
+    launcher::{self, BarPart, KeyAction, KeyboardState, VoiceUi},
+    models,
+    typing::{SpellAnswer, Typing, VoiceEvent},
+    ui,
 };
 use alvr_common::{
     glam::{Mat4, Quat, Vec2, Vec3},
@@ -60,8 +62,10 @@ const KEYCODE_DEL: i32 = 67;
 const KEYCODE_ENTER: i32 = 66;
 const KEYCODE_DPAD_LEFT: i32 = 21;
 const KEYCODE_DPAD_RIGHT: i32 = 22;
-/// VR keyboard width in meters, and its tilt back from upright (radians).
-const KB_WIDTH_M: f32 = 0.62;
+/// VR keyboard width in meters (until resized while dragging), its limits, and its tilt back
+/// from upright (radians) where it sits under what it types into.
+const KB_WIDTH_M: f32 = 0.82;
+const KB_WIDTH_RANGE: (f32, f32) = (0.45, 1.6);
 const KB_TILT: f32 = 0.5;
 
 // ---------------------------------------------------------------- JNI bridge (dev.astravr.host.Wm)
@@ -239,6 +243,15 @@ impl Bridge {
     fn close(&self, display: i32) {
         self.call(|env, c| env.call_static_method(c, "close", "(I)V", &[display.into()]).map(|_| ()));
     }
+
+    fn launch(&self, display: i32, pkg: &str, activity: &str) {
+        self.call(|env, c| {
+            let p = env.new_string(pkg)?;
+            let a = env.new_string(activity)?;
+            env.call_static_method(c, "launch", "(ILjava/lang/String;Ljava/lang/String;)V", &[display.into(), (&p).into(), (&a).into()])
+                .map(|_| ())
+        });
+    }
 }
 
 // ---------------------------------------------------------------- EGLImage import
@@ -248,16 +261,16 @@ type CreateImageFn = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_
 type DestroyImageFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32;
 type TargetTextureFn = unsafe extern "C" fn(u32, *mut c_void);
 
-struct EglFns {
-    display: *mut c_void,
-    get_client_buffer: GetClientBufferFn,
-    create_image: CreateImageFn,
-    destroy_image: DestroyImageFn,
-    target_texture: TargetTextureFn,
+pub(crate) struct EglFns {
+    pub display: *mut c_void,
+    pub get_client_buffer: GetClientBufferFn,
+    pub create_image: CreateImageFn,
+    pub destroy_image: DestroyImageFn,
+    pub target_texture: TargetTextureFn,
 }
 
 impl EglFns {
-    fn load(egl: &crate::egl::Egl) -> Option<Self> {
+    pub fn load(egl: &crate::egl::Egl) -> Option<Self> {
         let get = |n: &str| egl.api.get_proc_address(n).map(|f| f as *const c_void);
         unsafe {
             Some(Self {
@@ -277,6 +290,9 @@ pub struct AppWindow {
     pub id: u32,
     pub label: String,
     pub package: String,
+    /// The activity it was opened with, and when.
+    pub activity: String,
+    pub opened: Instant,
     display: i32,
     reader: ImageReader,
     _surface: NativeWindow,
@@ -347,6 +363,84 @@ struct Keyboard {
     repeat_at: Option<Instant>,
     last_shift: Option<Instant>,
     panel: ui::Panel,
+    /// Being moved by the laser.
+    drag: Option<KbDrag>,
+    /// Where it sits relative to what it types into, chosen when it opened (facing the head
+    /// then), unless the user has moved it.
+    rest: Option<Mat4>,
+    /// The word being typed (as sent), for suggestions and autocorrect. Cleared when the
+    /// cursor may have moved, since what surrounds it is unknown.
+    word: String,
+    /// The spell checker's answer about `word`.
+    answer: Option<SpellAnswer>,
+    /// The last autocorrection (as typed, as fixed, the separator after it), which a
+    /// backspace right after undoes.
+    last_fix: Option<(String, String, String)>,
+    /// A word the user put back after autocorrect: left alone from then on.
+    keep: Option<String>,
+    /// The last thing typed ended inside a word (voice text then needs a space first).
+    after_word: bool,
+    /// Voice typing is listening: since when, and the headset mic sample count then.
+    listening: bool,
+    /// The latest words heard, in case the final result comes back empty.
+    heard: String,
+    listen_check: Option<(Instant, u64)>,
+    note_until: Option<Instant>,
+}
+
+impl Keyboard {
+    /// Before a separator: the autocorrection to make, as (backspaces, replacement), and
+    /// remembers it so a backspace can undo it. (0, "") when the word stands.
+    fn autocorrect(&mut self, sep: &str) -> (usize, String) {
+        self.last_fix = None;
+        let word = std::mem::take(&mut self.word);
+        let answer = self.answer.take();
+        if word.chars().count() < 2 || self.keep.as_deref() == Some(word.as_str()) {
+            return (0, String::new());
+        }
+        let Some(a) = answer.filter(|a| a.word == word) else { return (0, String::new()) };
+        let Some(fix) = a.autocorrection().filter(|f| *f != word) else { return (0, String::new()) };
+        // Keep the typed word's capital.
+        let fix: String = if word.chars().next().is_some_and(char::is_uppercase) {
+            let mut c = fix.chars();
+            c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+        } else {
+            fix.to_string()
+        };
+        self.last_fix = Some((word.clone(), fix.clone(), sep.to_string()));
+        (word.chars().count(), fix)
+    }
+
+    /// The strip from the spell checker's answer about the word being typed.
+    fn refresh_suggestions(&mut self) {
+        let mut slots: [Option<String>; 3] = [None, None, None];
+        let mut auto = None;
+        if let Some(a) = self.answer.as_ref().filter(|a| a.word == self.word && !self.word.is_empty()) {
+            if !a.suggestions.is_empty() {
+                slots[0] = Some(self.word.clone());
+                slots[1] = a.suggestions.first().cloned();
+                slots[2] = a.suggestions.get(1).cloned();
+                if a.autocorrection().is_some() && self.keep.as_deref() != Some(self.word.as_str()) {
+                    auto = Some(1);
+                }
+            }
+        }
+        self.st.suggestions = slots;
+        self.st.autocorrect = auto;
+    }
+}
+
+struct KbDrag {
+    distance: f32,
+    /// From the laser's point to the keyboard's center, turned with the laser's heading (so
+    /// the keyboard sweeps around the user with it, staying whole rather than pivoting on
+    /// the grip).
+    offset: Vec3,
+}
+
+/// A rotation about the vertical axis to `dir`'s heading.
+fn heading(dir: Vec3) -> Quat {
+    Quat::from_rotation_y(f32::atan2(-dir.x, -dir.z))
 }
 
 /// GL and egui resources for the keyboard (made once).
@@ -396,7 +490,7 @@ struct Grab {
     local: Vec3,
 }
 
-/// Dragging a window's corner: the top-left corner stays put.
+/// Dragging a window's corner: the window resizes around its center.
 struct Resize {
     window: u32,
     /// The window as it was when the drag began; its surface is the drag surface.
@@ -428,6 +522,15 @@ pub struct Windows {
     kb_gfx: Option<KeyboardGfx>,
     /// Where the launcher panel is, for a keyboard typing into it.
     launcher_anchor: Option<(Mat4, f32)>,
+    /// Keyboard width (m), kept when it is resized.
+    kb_width: f32,
+    /// Where the keyboard was moved to, relative to what it types into: for windows, and for
+    /// the launcher. Used the next time it opens too.
+    kb_offset: [Option<Mat4>; 2],
+    /// Spelling suggestions and voice typing.
+    typing: Option<Typing>,
+    /// The head's position at the last input, for facing the keyboard.
+    head: Option<Vec3>,
     /// Keys typed into the launcher, taken by the main loop.
     pub launcher_keys: Vec<KeyAction>,
     last_target: Option<Target>,
@@ -470,6 +573,10 @@ impl Windows {
             kb: None,
             kb_gfx: None,
             launcher_anchor: None,
+            kb_width: KB_WIDTH_M,
+            kb_offset: [None, None],
+            typing: Typing::new(app),
+            head: None,
             launcher_keys: Vec::new(),
             last_target: None,
             scroll_acc: 0.0,
@@ -515,15 +622,31 @@ impl Windows {
     pub fn infos(&self) -> Vec<launcher::WindowInfo> {
         self.list
             .iter()
-            .map(|w| launcher::WindowInfo { id: w.id, label: w.label.clone(), minimized: w.minimized })
+            .map(|w| launcher::WindowInfo {
+                id: w.id,
+                label: w.label.clone(),
+                package: w.package.clone(),
+                minimized: w.minimized,
+                focused: self.focused == Some(w.id),
+            })
             .collect()
     }
 
     /// Opens `package` in a new window in front of `head`.
     pub fn open(&mut self, package: &str, activity: &str, label: &str, head: &Pose) -> Result<(), String> {
         // An app runs in one place: bring its window back rather than opening a second
-        // (which Android would leave empty, delivering the launch to the first).
-        if let Some(id) = self.list.iter().find(|w| w.package == package).map(|w| w.id) {
+        // (which Android would leave empty, delivering the launch to the first). Another of
+        // its activities (DroidDeck's SteamVR view, say) starts in that window too, so its
+        // task stays where it is: a new display would drag the whole task, and whatever runs
+        // in it (Steam), along.
+        if let Some(w) = self.list.iter().find(|w| w.package == package) {
+            let (id, display) = (w.id, w.display);
+            if !activity.is_empty() && w.activity != activity {
+                log::info!("window {id}: starting {activity} in it");
+                if let Some(b) = &self.bridge {
+                    b.launch(display, package, activity);
+                }
+            }
             self.focus(id, head);
             return Ok(());
         }
@@ -573,6 +696,8 @@ impl Windows {
             id,
             label: label.to_string(),
             package: package.to_string(),
+            activity: activity.to_string(),
+            opened: Instant::now(),
             display,
             reader,
             _surface: surface,
@@ -594,8 +719,14 @@ impl Windows {
         Ok(())
     }
 
-    /// In front of the user, turning left or right if another window is already there.
+    /// In front of the user, turning left or right if another window, or the launcher
+    /// (which stays open over everything), is already there.
     fn place_new(&self, panel: &mut ui::Panel, head: &Pose) {
+        let yaw_to = |p: Vec3| {
+            let d = p - head.position;
+            f32::atan2(d.x, d.z)
+        };
+        let launcher_yaw = self.launcher_anchor.map(|(pose, _)| yaw_to(pose.w_axis.truncate()));
         for k in [0.0f32, 1.0, -1.0, 2.0, -2.0] {
             let turned = Pose { orientation: Quat::from_rotation_y(k * 0.85) * head.orientation, position: head.position };
             panel.recenter(&turned, OPEN_DISTANCE);
@@ -605,7 +736,12 @@ impl Windows {
                 .iter()
                 .filter(|w| !w.minimized)
                 .all(|w| (w.panel.pose.w_axis.truncate() - at).length() > 0.7);
-            if free {
+            let apart = |a: f32, b: f32| {
+                let d = (a - b).rem_euclid(std::f32::consts::TAU);
+                d.min(std::f32::consts::TAU - d)
+            };
+            let clear_of_launcher = launcher_yaw.is_none_or(|ly| apart(ly, yaw_to(at)) > 0.7);
+            if free && clear_of_launcher {
                 return;
             }
         }
@@ -621,6 +757,16 @@ impl Windows {
         w.panel = panel;
         w.minimized = false;
         self.focused = Some(id);
+    }
+
+    /// Puts a window away (the dock brings it back).
+    pub fn minimize(&mut self, id: u32) {
+        if let Some(w) = self.list.iter_mut().find(|w| w.id == id) {
+            w.minimized = true;
+            if self.kb.as_ref().is_some_and(|k| k.target == KbTarget::Window(id)) {
+                self.close_keyboard();
+            }
+        }
     }
 
     pub fn close(&mut self, id: u32) {
@@ -655,6 +801,7 @@ impl Windows {
     /// Picks up new app frames and repaints window bars that changed. Call once per frame.
     pub fn update(&mut self) {
         self.place_keyboard();
+        self.update_typing();
         let Some(f) = &self.egl else { return };
         let gl = &self.gl;
         for w in &mut self.list {
@@ -689,7 +836,7 @@ impl Windows {
                 kb.st.flash = None;
                 kb.flash_until = None;
             }
-            if kb.shown != Some(kb.st) {
+            if kb.shown.as_ref() != Some(&kb.st) {
                 let out = launcher::paint_keyboard(&g.ctx, &kb.st);
                 let mut delta = out.textures_delta;
                 unsafe {
@@ -706,7 +853,7 @@ impl Windows {
                     gl.generate_mipmap(glow::TEXTURE_2D);
                     gl.bind_framebuffer(glow::FRAMEBUFFER, None);
                 }
-                kb.shown = Some(kb.st);
+                kb.shown = Some(kb.st.clone());
             }
         }
         // Window bars: repaint only when what they show changes.
@@ -798,7 +945,7 @@ impl Windows {
     /// Shows the keyboard typing into `target` (or hides it with None).
     pub fn show_keyboard(&mut self, target: Option<KbTarget>) {
         match target {
-            None => self.kb = None,
+            None => self.close_keyboard(),
             Some(t) if self.kb.as_ref().is_some_and(|k| k.target == t) => {}
             Some(t) => {
                 if self.kb_gfx.is_none() {
@@ -810,7 +957,8 @@ impl Windows {
                         }
                     }
                 }
-                let h = KB_WIDTH_M * launcher::KB.y / launcher::KB.x;
+                self.close_keyboard();
+                let h = self.kb_width * launcher::KB.y / launcher::KB.x;
                 self.kb = Some(Keyboard {
                     target: t,
                     st: KeyboardState::default(),
@@ -818,7 +966,18 @@ impl Windows {
                     flash_until: None,
                     repeat_at: None,
                     last_shift: None,
-                    panel: ui::Panel { pose: Mat4::IDENTITY, width: KB_WIDTH_M, height: h, radius: 0.0 },
+                    panel: ui::Panel { pose: Mat4::IDENTITY, width: self.kb_width, height: h, radius: 0.0 },
+                    drag: None,
+                    rest: None,
+                    word: String::new(),
+                    answer: None,
+                    last_fix: None,
+                    keep: None,
+                    after_word: false,
+                    listening: false,
+                    heard: String::new(),
+                    listen_check: None,
+                    note_until: None,
                 });
                 self.place_keyboard();
             }
@@ -867,31 +1026,196 @@ impl Windows {
         }
     }
 
-    /// Puts the keyboard under whatever it types into, tilted back like a laptop's.
-    fn place_keyboard(&mut self) {
-        let Some(kb) = &mut self.kb else { return };
-        let (anchor, below) = match kb.target {
+    /// The pose of what the keyboard types into, and how far below its center the keyboard
+    /// goes by default.
+    fn kb_anchor(&self, target: KbTarget) -> Option<(Mat4, f32)> {
+        match target {
             KbTarget::Window(id) => {
-                let Some(w) = self.list.iter().find(|w| w.id == id && !w.minimized) else {
-                    self.kb = None;
-                    return;
-                };
-                let bar = w.bar();
-                (w.panel.pose, w.panel.height / 2.0 + BAR_GAP_M + bar.height + 0.035)
+                let w = self.list.iter().find(|w| w.id == id && !w.minimized)?;
+                Some((w.panel.pose, w.panel.height / 2.0 + BAR_GAP_M + w.bar().height + 0.035))
             }
-            KbTarget::Launcher => {
-                let Some((pose, h)) = self.launcher_anchor else {
-                    self.kb = None;
-                    return;
-                };
-                (pose, h / 2.0 + 0.11)
-            }
+            KbTarget::Launcher => self.launcher_anchor.map(|(pose, h)| (pose, h / 2.0 + 0.11)),
+        }
+    }
+
+    fn kb_slot(target: KbTarget) -> usize {
+        match target {
+            KbTarget::Window(_) => 0,
+            KbTarget::Launcher => 1,
+        }
+    }
+
+    /// Puts the keyboard under whatever it types into, tilted back like a laptop's, or where
+    /// the user moved it (relative to that, so it follows a moved window).
+    fn place_keyboard(&mut self) {
+        let Some(target) = self.kb.as_ref().map(|k| k.target) else { return };
+        let Some((anchor, below)) = self.kb_anchor(target) else {
+            self.close_keyboard();
+            return;
         };
+        let offset = self.kb_offset[Self::kb_slot(target)];
+        let head = self.head;
+        let Some(kb) = &mut self.kb else { return };
+        if kb.drag.is_some() {
+            return;
+        }
         let h = kb.panel.height;
-        kb.panel.pose = anchor
-            * Mat4::from_translation(Vec3::new(0.0, -below, 0.06))
-            * Mat4::from_rotation_x(-KB_TILT)
-            * Mat4::from_translation(Vec3::new(0.0, -h / 2.0, 0.0));
+        if kb.rest.is_none() {
+            // Just under what it types into, turned to face the head (so it reads square on
+            // whatever the window's height); a laptop-like tilt until the head is known.
+            kb.rest = Some(match head {
+                Some(eye) => {
+                    let p = anchor.transform_point3(Vec3::new(0.0, -below - h / 2.0, 0.08));
+                    anchor.inverse() * Mat4::from_translation(p) * Mat4::from_quat(ui::facing(p, eye))
+                }
+                None => {
+                    Mat4::from_translation(Vec3::new(0.0, -below, 0.06))
+                        * Mat4::from_rotation_x(-KB_TILT)
+                        * Mat4::from_translation(Vec3::new(0.0, -h / 2.0, 0.0))
+                }
+            });
+        }
+        kb.panel.pose = anchor * offset.or(kb.rest).unwrap_or(Mat4::IDENTITY);
+    }
+
+    /// Hides the keyboard, dropping any voice typing in progress.
+    fn close_keyboard(&mut self) {
+        if self.kb.as_ref().is_some_and(|k| k.listening) {
+            if let Some(t) = &self.typing {
+                t.voice_cancel();
+            }
+        }
+        self.kb = None;
+    }
+
+    /// For alvr_server_core::set_microphone_sink.
+    pub fn mic_sink(&self) -> Option<alvr_server_core::MicrophoneSink> {
+        self.typing.as_ref().map(|t| t.mic_sink())
+    }
+
+    /// Takes the spell checker's and recognizer's answers. Call once per frame.
+    fn update_typing(&mut self) {
+        let Some(t) = &self.typing else { return };
+        let Some(kb) = &mut self.kb else {
+            while t.poll_spell().is_some() {}
+            while t.poll_voice().is_some() {}
+            return;
+        };
+        while let Some(a) = t.poll_spell() {
+            if a.word == kb.word {
+                kb.answer = Some(a);
+            }
+        }
+        kb.refresh_suggestions();
+        if kb.note_until.is_some_and(|u| Instant::now() >= u) {
+            kb.note_until = None;
+            if matches!(kb.st.voice, VoiceUi::Note(_)) {
+                kb.st.voice = VoiceUi::Off;
+            }
+        }
+        // No audio from the headset a moment after the mic key: say so rather than wait.
+        if let Some((since, n0)) = kb.listen_check {
+            if !kb.listening {
+                kb.listen_check = None;
+            } else if t.mic_heard() > n0 {
+                kb.listen_check = None;
+            } else if since.elapsed() > Duration::from_millis(2500) {
+                log::info!("voice typing: no audio from the headset's mic");
+                t.voice_cancel();
+                kb.listening = false;
+                kb.listen_check = None;
+                kb.st.voice = VoiceUi::Note("No sound from the headset's mic".into());
+                kb.note_until = Some(Instant::now() + Duration::from_secs(4));
+            }
+        }
+        let mut commit: Option<String> = None;
+        while let Some(ev) = t.poll_voice() {
+            match ev {
+                VoiceEvent::Ready => {}
+                VoiceEvent::Partial(text) => {
+                    if !text.trim().is_empty() {
+                        kb.heard = text.clone();
+                    }
+                    if matches!(kb.st.voice, VoiceUi::Listening(_)) {
+                        kb.st.voice = VoiceUi::Listening(text);
+                    }
+                }
+                VoiceEvent::SpeechEnd => t.voice_end_audio(),
+                VoiceEvent::Final(text) => {
+                    kb.listening = false;
+                    kb.st.voice = VoiceUi::Off;
+                    let text = if text.trim().is_empty() { std::mem::take(&mut kb.heard) } else { text };
+                    if !text.trim().is_empty() {
+                        commit = Some(text.trim().to_string());
+                    }
+                }
+                VoiceEvent::Error(code) => {
+                    kb.listening = false;
+                    let msg = match code {
+                        6 | 7 => "Didn't catch that",
+                        9 => "Voice typing needs the microphone permission",
+                        2 | 4 | 11 => "Speech service unreachable",
+                        12 | 13 => "Language not supported",
+                        _ => "Voice typing stopped",
+                    };
+                    log::info!("voice typing: recognizer error {code}");
+                    kb.st.voice = VoiceUi::Note(msg.into());
+                    kb.note_until = Some(Instant::now() + Duration::from_secs(3));
+                }
+                VoiceEvent::End => {
+                    kb.listening = false;
+                    if matches!(kb.st.voice, VoiceUi::Listening(_)) {
+                        kb.st.voice = VoiceUi::Off;
+                    }
+                }
+            }
+        }
+        if let Some(text) = commit {
+            let text = if kb.after_word { format!(" {text}") } else { text };
+            kb.after_word = text.chars().last().is_some_and(|c| c.is_alphanumeric());
+            kb.word.clear();
+            kb.answer = None;
+            kb.last_fix = None;
+            let target = kb.target;
+            log::info!("voice typing: typing {} chars into {target:?}", text.chars().count());
+            self.emit(target, 0, &text, None);
+        }
+    }
+
+    /// Sends to what the keyboard types into: `deletes` backspaces, then `text`, then `key`.
+    fn emit(&mut self, target: KbTarget, deletes: usize, text: &str, key: Option<i32>) {
+        match target {
+            KbTarget::Launcher => {
+                self.launcher_keys.extend(std::iter::repeat_n(KeyAction::Backspace, deletes));
+                self.launcher_keys.extend(text.chars().map(|c| match c {
+                    ' ' => KeyAction::Space,
+                    '\n' => KeyAction::Enter,
+                    c => KeyAction::Char(c),
+                }));
+                if let Some(k) = key {
+                    self.launcher_keys.push(match k {
+                        KEYCODE_DEL => KeyAction::Backspace,
+                        KEYCODE_ENTER => KeyAction::Enter,
+                        KEYCODE_DPAD_LEFT => KeyAction::Left,
+                        _ => KeyAction::Right,
+                    });
+                }
+            }
+            KbTarget::Window(id) => {
+                let display = self.list.iter().find(|w| w.id == id).map(|w| w.display);
+                if let (Some(d), Some(b)) = (display, &self.bridge) {
+                    for _ in 0..deletes {
+                        b.key(d, KEYCODE_DEL);
+                    }
+                    if !text.is_empty() {
+                        b.text(d, text);
+                    }
+                    if let Some(k) = key {
+                        b.key(d, k);
+                    }
+                }
+            }
+        }
     }
 
     /// The keyboard to draw: model matrix and texture.
@@ -910,19 +1234,95 @@ impl Windows {
     fn press_key(&mut self, action: KeyAction) {
         let Some(kb) = &mut self.kb else { return };
         let target = kb.target;
-        let mut send_text: Option<String> = None;
-        let mut send_key: Option<i32> = None;
+        // (backspaces, text, key code) to send.
+        let mut out: Option<(usize, String, Option<i32>)> = None;
         match action {
             KeyAction::Char(c) => {
                 let up = kb.st.shift || kb.st.caps;
-                send_text = Some(if up { c.to_uppercase().collect() } else { c.to_string() });
+                let typed: String = if up { c.to_uppercase().collect() } else { c.to_string() };
                 kb.st.shift = false;
+                kb.last_fix = None;
+                if c.is_alphanumeric() || c == '\'' {
+                    kb.word.push_str(&typed);
+                    kb.after_word = true;
+                    out = Some((0, typed, None));
+                } else {
+                    // Punctuation ends the word: correct it first.
+                    let (del, fixed) = kb.autocorrect(&typed);
+                    out = Some((del, fixed + &typed, None));
+                    kb.after_word = false;
+                }
             }
-            KeyAction::Space => send_text = Some(" ".into()),
-            KeyAction::Backspace => send_key = Some(KEYCODE_DEL),
-            KeyAction::Enter => send_key = Some(KEYCODE_ENTER),
-            KeyAction::Left => send_key = Some(KEYCODE_DPAD_LEFT),
-            KeyAction::Right => send_key = Some(KEYCODE_DPAD_RIGHT),
+            KeyAction::Space => {
+                let (del, fixed) = kb.autocorrect(" ");
+                out = Some((del, fixed + " ", None));
+                kb.after_word = false;
+            }
+            KeyAction::Enter => {
+                let (del, fixed) = kb.autocorrect("\n");
+                out = Some((del, fixed, Some(KEYCODE_ENTER)));
+                // Not undoable across the new line.
+                kb.last_fix = None;
+                kb.after_word = false;
+            }
+            KeyAction::Backspace => match kb.last_fix.take() {
+                // Right after an autocorrection: put back what was typed, and keep it.
+                Some((typed, fixed, sep)) if kb.word.is_empty() => {
+                    let del = fixed.chars().count() + sep.chars().count();
+                    out = Some((del, typed.clone(), None));
+                    kb.keep = Some(typed.clone());
+                    kb.word = typed;
+                    kb.answer = None;
+                    kb.after_word = true;
+                }
+                _ => {
+                    kb.word.pop();
+                    kb.answer = None;
+                    kb.after_word = !kb.word.is_empty();
+                    out = Some((0, String::new(), Some(KEYCODE_DEL)));
+                }
+            },
+            KeyAction::Left | KeyAction::Right => {
+                // The cursor moves somewhere unknown: the word being typed is over.
+                kb.word.clear();
+                kb.answer = None;
+                kb.last_fix = None;
+                kb.after_word = false;
+                out = Some((0, String::new(), Some(if action == KeyAction::Left { KEYCODE_DPAD_LEFT } else { KEYCODE_DPAD_RIGHT })));
+            }
+            KeyAction::Suggest(slot) => {
+                if let Some(pick) = kb.st.suggestions.get(slot).cloned().flatten() {
+                    let typed = std::mem::take(&mut kb.word);
+                    if slot == 0 {
+                        // The word as typed: keep it.
+                        out = Some((0, " ".into(), None));
+                    } else {
+                        let del = typed.chars().count();
+                        kb.last_fix = Some((typed, pick.clone(), " ".into()));
+                        out = Some((del, pick + " ", None));
+                    }
+                    kb.answer = None;
+                    kb.after_word = false;
+                }
+            }
+            KeyAction::Mic => {
+                if kb.listening {
+                    // Done talking: the result comes back, and is typed, shortly.
+                    kb.listening = false;
+                    if let Some(t) = &self.typing {
+                        t.voice_stop();
+                    }
+                } else if self.typing.as_ref().is_some_and(|t| t.voice_available() && t.voice_start()) {
+                    kb.listening = true;
+                    kb.heard.clear();
+                    kb.listen_check = self.typing.as_ref().map(|t| (Instant::now(), t.mic_heard()));
+                    kb.note_until = None;
+                    kb.st.voice = VoiceUi::Listening(String::new());
+                } else {
+                    kb.st.voice = VoiceUi::Note("Voice typing isn't available".into());
+                    kb.note_until = Some(Instant::now() + Duration::from_secs(3));
+                }
+            }
             KeyAction::Shift => {
                 let double = kb.last_shift.is_some_and(|t| t.elapsed() < Duration::from_millis(400));
                 if kb.st.caps {
@@ -938,30 +1338,21 @@ impl Windows {
             }
             KeyAction::Symbols => kb.st.symbols = true,
             KeyAction::Letters => kb.st.symbols = false,
+            KeyAction::Move => {}
             KeyAction::Hide => {
-                self.kb = None;
+                self.close_keyboard();
                 return;
             }
         }
-        if send_text.is_none() && send_key.is_none() {
-            return;
-        }
-        match target {
-            KbTarget::Launcher => self.launcher_keys.push(match (&send_text, action) {
-                (Some(t), KeyAction::Char(_)) => KeyAction::Char(t.chars().next().unwrap_or(' ')),
-                _ => action,
-            }),
-            KbTarget::Window(id) => {
-                let display = self.list.iter().find(|w| w.id == id).map(|w| w.display);
-                if let (Some(d), Some(b)) = (display, &self.bridge) {
-                    if let Some(t) = send_text {
-                        b.text(d, &t);
-                    }
-                    if let Some(k) = send_key {
-                        b.key(d, k);
-                    }
-                }
+        let word = kb.word.clone();
+        kb.refresh_suggestions();
+        if !word.is_empty() && kb.answer.is_none() {
+            if let Some(t) = &self.typing {
+                t.check(&word);
             }
+        }
+        if let Some((del, text, key)) = out {
+            self.emit(target, del, &text, key);
         }
     }
 
@@ -977,7 +1368,7 @@ impl Windows {
     }
 
     pub fn grabbing(&self) -> bool {
-        self.grab.is_some() || self.resize.is_some()
+        self.grab.is_some() || self.resize.is_some() || self.kb.as_ref().is_some_and(|k| k.drag.is_some())
     }
 
     /// Gives a window's display a new size (after a corner drag): a new image reader of
@@ -1024,6 +1415,7 @@ impl Windows {
         head: &Pose,
     ) -> Output {
         let mut out = Output::default();
+        self.head = Some(head.position);
         let was_down = self.trigger_down;
         self.trigger_down = if was_down { inp.trigger > 0.35 } else { inp.trigger > 0.55 };
         let pressed = self.trigger_down && !was_down;
@@ -1043,8 +1435,43 @@ impl Windows {
             }
         }
 
-        // Resizing by the corner grip: the top-left corner stays, the grip follows the laser
-        // on the window's plane, and the app gets the new size on release.
+        // Moving the keyboard by its grip (or frame): it follows the laser at a set distance,
+        // facing the head; the stick pushes it away / pulls it in (up / down) and makes it
+        // bigger / smaller (right / left).
+        if self.kb.as_ref().is_some_and(|k| k.drag.is_some()) {
+            let anchor = self.kb.as_ref().and_then(|k| self.kb_anchor(k.target));
+            let kb = self.kb.as_mut().unwrap();
+            if released || hand.is_none() {
+                kb.drag = None;
+                kb.st.dragging = false;
+                if let Some((a, _)) = anchor {
+                    self.kb_offset[Self::kb_slot(kb.target)] = Some(a.inverse() * kb.panel.pose);
+                }
+                out.sound = Some(Sfx::Drop);
+                return out;
+            }
+            if let (Some(hp), Some(d)) = (hand, kb.drag.as_mut()) {
+                let tip = hp.position + hp.orientation * models::controller_layout(0.0).tip;
+                let dir = hp.orientation * Vec3::NEG_Z;
+                d.distance = (d.distance + inp.stick_y * 0.02).clamp(0.3, 3.0);
+                if inp.stick_x.abs() > 0.2 {
+                    let w = (self.kb_width * (1.0 + inp.stick_x * 0.012)).clamp(KB_WIDTH_RANGE.0, KB_WIDTH_RANGE.1);
+                    // Grows about the grabbed point.
+                    d.offset *= w / self.kb_width;
+                    self.kb_width = w;
+                    kb.panel.width = w;
+                    kb.panel.height = w * launcher::KB.y / launcher::KB.x;
+                }
+                let center = tip + dir * d.distance + heading(dir) * d.offset;
+                let rot = ui::facing(center, head.position);
+                kb.panel.pose = Mat4::from_translation(center) * Mat4::from_quat(rot);
+            }
+            return out;
+        }
+
+        // Resizing by the corner grip: the window grows or shrinks around its center (it
+        // stays where it is), the grip follows the laser on the window's surface, and the
+        // app gets the new size on release.
         if let Some(r) = &self.resize {
             let id = r.window;
             let mut done = released || hand.is_none();
@@ -1055,29 +1482,15 @@ impl Windows {
                 let o = inv.transform_point3(tip);
                 let d = inv.transform_vector3(hp.orientation * Vec3::NEG_Z);
                 if let Some((s, y, _)) = st.surface_hit_local(o, d) {
-                    // Distance along the surface from the left edge, and down from the top.
-                    let along = if st.radius > 0.0 { s * st.radius } else { s } + st.width / 2.0 - r.offset.x;
-                    let down = st.height / 2.0 - (y - r.offset.y);
+                    // The corner's distance from the center, along the surface and down.
+                    let along = if st.radius > 0.0 { s * st.radius } else { s } - r.offset.x;
+                    let down = r.offset.y - y;
                     let min_w = w.min.0 as f32 * M_PER_PX;
                     let min_h = w.min.1 as f32 * M_PER_PX;
                     let max = MAX_PX as f32 * M_PER_PX;
-                    let width = along.clamp(min_w, max);
-                    let height = down.clamp(min_h, max);
-                    // New center: halfway along the new width from the old left edge.
-                    let shift = (width - st.width) / 2.0;
-                    let dy = (st.height - height) / 2.0;
-                    let center = if st.radius > 0.0 {
-                        let a = shift / st.radius;
-                        let rr = st.radius;
-                        Mat4::from_translation(Vec3::new(0.0, dy, rr))
-                            * Mat4::from_rotation_y(-a)
-                            * Mat4::from_translation(Vec3::new(0.0, 0.0, -rr))
-                    } else {
-                        Mat4::from_translation(Vec3::new(shift, dy, 0.0))
-                    };
-                    w.panel.width = width;
-                    w.panel.height = height;
-                    w.panel.pose = st.pose * center;
+                    w.panel.width = (2.0 * along).clamp(min_w, max);
+                    w.panel.height = (2.0 * down).clamp(min_h, max);
+                    w.panel.pose = st.pose;
                 }
             } else {
                 done = true;
@@ -1115,6 +1528,7 @@ impl Windows {
                     let tip = hp.position + hp.orientation * models::controller_layout(0.0).tip;
                     let inv = w.panel.pose.inverse();
                     let hit = w.panel.surface_hit_local(inv.transform_point3(tip), inv.transform_vector3(h.point - tip));
+                    // Where the grip was taken relative to the corner (right edge, bottom).
                     let offset = hit.map_or(Vec2::ZERO, |(s, y, _)| {
                         let along = if w.panel.radius > 0.0 { s * w.panel.radius } else { s };
                         Vec2::new(along - w.panel.width / 2.0, y + w.panel.height / 2.0)
@@ -1148,10 +1562,27 @@ impl Windows {
                 kb.repeat_at = None;
             }
         }
+        // The grip, or the frame between keys, picks the keyboard up.
+        if let (Some((Target::Keyboard, h)), Some(hp)) = (target, hand) {
+            let on_grip = kb_key.is_some_and(|i| self.kb.as_ref().is_some_and(|kb| launcher::keyboard_keys(&kb.st)[i].action == KeyAction::Move));
+            if pressed && (on_grip || kb_key.is_none()) {
+                if let Some(kb) = &mut self.kb {
+                    let tip = hp.position + hp.orientation * models::controller_layout(0.0).tip;
+                    let dir = hp.orientation * Vec3::NEG_Z;
+                    let center = kb.panel.pose.w_axis.truncate();
+                    let offset = heading(dir).inverse() * (center - h.point);
+                    kb.drag = Some(KbDrag { distance: (h.point - tip).length(), offset });
+                    kb.st.dragging = true;
+                    out.tick = true;
+                    out.sound = Some(Sfx::Grab);
+                    return out;
+                }
+            }
+        }
         if let (Some(i), Some(kb)) = (kb_key, self.kb.as_ref()) {
             let action = launcher::keyboard_keys(&kb.st)[i].action;
             let repeat = kb.repeat_at.is_some_and(|t| Instant::now() >= t) && self.trigger_down;
-            if pressed || inp.primary_pressed || repeat {
+            if (pressed || inp.primary_pressed || repeat) && action != KeyAction::Move {
                 if let Some(kb) = &mut self.kb {
                     kb.st.flash = Some(i);
                     kb.flash_until = Some(Instant::now() + Duration::from_millis(110));
@@ -1163,7 +1594,7 @@ impl Windows {
                 out.sound = Some(match action {
                     KeyAction::Backspace => Sfx::KeyDelete,
                     KeyAction::Enter => Sfx::KeyEnter,
-                    KeyAction::Char(_) | KeyAction::Space | KeyAction::Left | KeyAction::Right => Sfx::Key,
+                    KeyAction::Char(_) | KeyAction::Space | KeyAction::Left | KeyAction::Right | KeyAction::Suggest(_) => Sfx::Key,
                     _ => Sfx::KeyAlt,
                 });
                 self.press_key(action);

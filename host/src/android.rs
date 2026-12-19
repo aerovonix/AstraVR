@@ -18,11 +18,19 @@ pub struct AppInfo {
     pub is_game: bool,
     /// Declares the Google Cardboard (or Daydream) intent category.
     pub cardboard: bool,
+    /// An OpenXR activity (Khronos' immersive HMD category): it runs through AstraVR's
+    /// OpenXR runtime.
+    pub openxr: bool,
+    /// Has a launcher entry (OpenXR-only activities have none and show only in the library).
+    pub launcher: bool,
     /// ICON_PX x ICON_PX, RGBA8, straight alpha.
     pub icon: Vec<u8>,
 }
 
 pub type SharedApps = Arc<Mutex<Option<Vec<AppInfo>>>>;
+
+/// Goes up each time the app list is replaced, so the launcher knows to reload icons.
+pub static APPS_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn vm(app: &AndroidApp) -> jni::errors::Result<JavaVM> {
     unsafe { JavaVM::from_raw(app.vm_as_ptr() as *mut _) }
@@ -33,7 +41,10 @@ fn activity(app: &AndroidApp) -> JObject<'static> {
     unsafe { JObject::from_raw(app.activity_as_ptr() as jni::sys::jobject) }
 }
 
-/// Enumerates launchable apps on a background thread (icons take a while).
+/// Enumerates launchable apps on a background thread (icons take a while), and keeps the
+/// list current: every few seconds it asks Android whether any package changed since the
+/// last scan (`PackageManager.getChangedPackages`, a cheap sequence-number check) and scans
+/// again if so.
 pub fn load_apps_async(app: &AndroidApp) -> SharedApps {
     let out: SharedApps = Arc::new(Mutex::new(None));
     let (vm_ptr, act_ptr) = (app.vm_as_ptr() as usize, app.activity_as_ptr() as usize);
@@ -41,26 +52,58 @@ pub fn load_apps_async(app: &AndroidApp) -> SharedApps {
     std::thread::Builder::new()
         .name("app-scan".into())
         .spawn(move || {
-            let t0 = std::time::Instant::now();
-            let result = (|| -> jni::errors::Result<Vec<AppInfo>> {
-                let vm = unsafe { JavaVM::from_raw(vm_ptr as *mut _) }?;
-                let mut env = vm.attach_current_thread()?;
+            let Ok(vm) = (unsafe { JavaVM::from_raw(vm_ptr as *mut _) }) else { return };
+            let Ok(mut env) = vm.attach_current_thread() else { return };
+            // This thread outlives activity instances (Android can recreate the activity, which
+            // frees the reference it was started with): it works with the application context.
+            let context = {
                 let activity = unsafe { JObject::from_raw(act_ptr as jni::sys::jobject) };
-                list_apps(&mut env, &activity)
-            })();
-            match result {
-                Ok(apps) => {
-                    log::info!(
-                        "found {} launchable apps ({} Cardboard) in {:.1} s",
-                        apps.len(),
-                        apps.iter().filter(|a| a.cardboard).count(),
-                        t0.elapsed().as_secs_f32()
-                    );
-                    *dst.lock().unwrap() = Some(apps);
+                let ctx = env
+                    .call_method(&activity, "getApplicationContext", "()Landroid/content/Context;", &[])
+                    .and_then(|c| c.l())
+                    .and_then(|c| env.new_global_ref(c));
+                match ctx {
+                    Ok(c) => c,
+                    Err(e) => {
+                        env.exception_clear().ok();
+                        log::warn!("app list: no application context: {e}");
+                        return;
+                    }
                 }
-                Err(e) => {
-                    log::error!("app scan failed: {e}");
-                    *dst.lock().unwrap() = Some(Vec::new());
+            };
+            let activity = context.as_obj();
+            let mut seq = change_sequence(&mut env, activity, 0).map_or(0, |(s, _)| s);
+            loop {
+                let t0 = std::time::Instant::now();
+                match list_apps(&mut env, activity) {
+                    Ok(apps) => {
+                        log::info!(
+                            "found {} launchable apps ({} Cardboard) in {:.1} s",
+                            apps.len(),
+                            apps.iter().filter(|a| a.cardboard).count(),
+                            t0.elapsed().as_secs_f32()
+                        );
+                        *dst.lock().unwrap() = Some(apps);
+                    }
+                    Err(e) => {
+                        env.exception_clear().ok();
+                        log::error!("app scan failed: {e}");
+                        dst.lock().unwrap().get_or_insert_with(Vec::new);
+                    }
+                }
+                APPS_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Wait for a change.
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    match change_sequence(&mut env, activity, seq) {
+                        Some((next, changed)) if changed > 0 => {
+                            log::info!("{changed} package(s) changed; rescanning apps");
+                            seq = next;
+                            break;
+                        }
+                        Some((next, _)) => seq = next,
+                        None => {}
+                    }
                 }
             }
         })
@@ -68,10 +111,45 @@ pub fn load_apps_async(app: &AndroidApp) -> SharedApps {
     out
 }
 
+/// `getChangedPackages(since)`: the current sequence number and how many packages changed
+/// since `since` (None if the call failed).
+fn change_sequence(env: &mut JNIEnv, activity: &JObject, since: i32) -> Option<(i32, usize)> {
+    let r = env.with_local_frame(8, |env| -> jni::errors::Result<Option<(i32, usize)>> {
+        let pm = env.call_method(activity, "getPackageManager", "()Landroid/content/pm/PackageManager;", &[])?.l()?;
+        let ch = env.call_method(&pm, "getChangedPackages", "(I)Landroid/content/pm/ChangedPackages;", &[since.into()])?.l()?;
+        if ch.is_null() {
+            return Ok(Some((since, 0)));
+        }
+        let next = env.call_method(&ch, "getSequenceNumber", "()I", &[])?.i()?;
+        let names = env.call_method(&ch, "getPackageNames", "()Ljava/util/List;", &[])?.l()?;
+        let n = env.call_method(&names, "size", "()I", &[])?.i()?;
+        Ok(Some((next, n.max(0) as usize)))
+    });
+    match r {
+        Ok(v) => v,
+        Err(e) => {
+            env.exception_clear().ok();
+            log::warn!("package change check: {e}");
+            None
+        }
+    }
+}
+
+/// Activities with `category` and the MAIN action.
 fn query(env: &mut JNIEnv, pm: &JObject, category: &str) -> jni::errors::Result<Vec<(String, String)>> {
+    query_action(env, pm, Some("android.intent.action.MAIN"), category)
+}
+
+/// Activities with `category`; with no action, any activity whose filter has some action.
+fn query_action(env: &mut JNIEnv, pm: &JObject, action: Option<&str>, category: &str) -> jni::errors::Result<Vec<(String, String)>> {
     env.with_local_frame(64, |env| {
-        let action = env.new_string("android.intent.action.MAIN")?;
-        let intent = env.new_object("android/content/Intent", "(Ljava/lang/String;)V", &[(&action).into()])?;
+        let intent = match action {
+            Some(a) => {
+                let action = env.new_string(a)?;
+                env.new_object("android/content/Intent", "(Ljava/lang/String;)V", &[(&action).into()])?
+            }
+            None => env.new_object("android/content/Intent", "()V", &[])?,
+        };
         let cat = env.new_string(category)?;
         env.call_method(&intent, "addCategory", "(Ljava/lang/String;)Landroid/content/Intent;", &[(&cat).into()])?;
         let list = env
@@ -98,6 +176,18 @@ fn get_string_field(env: &mut JNIEnv, obj: &JObject, name: &str) -> jni::errors:
     Ok(env.get_string(&s.into())?.into())
 }
 
+/// The action on DroidDeck's SteamVR activity.
+const DROIDDECK_XR_ACTION: &str = "com.droiddeck.launcher.XR";
+
+impl AppInfo {
+    /// DroidDeck's SteamVR activity. Recognised by its class, which keeps DroidDeck's name
+    /// when the app is installed under another package name (as some installs are, to get a
+    /// game's performance profile).
+    pub fn is_droiddeck(&self) -> bool {
+        self.activity.starts_with("com.droiddeck.launcher.")
+    }
+}
+
 fn list_apps(env: &mut JNIEnv, activity: &JObject) -> jni::errors::Result<Vec<AppInfo>> {
     let pm = env
         .call_method(activity, "getPackageManager", "()Landroid/content/pm/PackageManager;", &[])?
@@ -113,11 +203,37 @@ fn list_apps(env: &mut JNIEnv, activity: &JObject) -> jni::errors::Result<Vec<Ap
     }
 
     let launchable = query(env, &pm, "android.intent.category.LAUNCHER")?;
+    // OpenXR apps declare this category on their immersive activity, often next to a custom
+    // action rather than MAIN (DroidDeck's SteamVR activity, for one). Some Android builds
+    // match no filter for an intent without an action, so the known actions are asked too.
+    let mut immersive: Vec<(String, String)> = Vec::new();
+    for action in [None, Some("android.intent.action.MAIN"), Some(DROIDDECK_XR_ACTION)] {
+        match query_action(env, &pm, action, "org.khronos.openxr.intent.category.IMMERSIVE_HMD") {
+            Ok(list) => {
+                for e in list {
+                    if !immersive.contains(&e) {
+                        immersive.push(e);
+                    }
+                }
+            }
+            Err(e) => {
+                env.exception_clear().ok();
+                log::warn!("OpenXR app query ({action:?}): {e}");
+            }
+        }
+    }
+    let mut entries: Vec<(String, String, bool)> = launchable.into_iter().map(|(p, a)| (p, a, true)).collect();
+    for (p, a) in &immersive {
+        if !entries.iter().any(|(ep, ea, _)| ep == p && ea == a) {
+            entries.push((p.clone(), a.clone(), false));
+        }
+    }
     let mut apps = Vec::new();
-    for (pkg, activity_name) in launchable {
+    for (pkg, activity_name, in_launcher) in entries {
         if pkg == own {
             continue;
         }
+        let openxr = immersive.iter().any(|(p, a)| *p == pkg && *a == activity_name);
         let info = env.with_local_frame(32, |env| -> jni::errors::Result<AppInfo> {
             let jpkg = env.new_string(&pkg)?;
             let jcls = env.new_string(&activity_name)?;
@@ -151,6 +267,8 @@ fn list_apps(env: &mut JNIEnv, activity: &JObject) -> jni::errors::Result<Vec<Ap
                 activity: activity_name.clone(),
                 is_game,
                 cardboard: vr_pkgs.contains(&pkg),
+                openxr,
+                launcher: in_launcher,
                 icon,
             })
         });
@@ -279,6 +397,28 @@ pub fn start_stream_service(app: &AndroidApp) {
     match r {
         Ok(()) => log::info!("foreground service started"),
         Err(e) => log::warn!("could not start the foreground service: {e}"),
+    }
+}
+
+/// Restarts AstraVR (see Restarter.java); this process ends shortly after.
+pub fn restart(app: &AndroidApp) {
+    let r = (|| -> jni::errors::Result<()> {
+        let vm = vm(app)?;
+        let mut env = vm.attach_current_thread()?;
+        let act = activity(app);
+        let r = env.with_local_frame(8, |env| -> jni::errors::Result<()> {
+            let cls = app_class(env, &act, "dev.astravr.host.Restarter")?;
+            env.call_static_method(&cls, "restart", "(Landroid/app/Activity;)V", &[(&act).into()])?;
+            Ok(())
+        });
+        if r.is_err() {
+            env.exception_describe().ok();
+            env.exception_clear().ok();
+        }
+        r
+    })();
+    if let Err(e) = r {
+        log::warn!("restart: {e}");
     }
 }
 

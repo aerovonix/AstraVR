@@ -8,7 +8,7 @@ import android.view.Surface;
 
 /** AstraVR's side of the window helper link. The native code calls these statics. */
 public final class Wm {
-    static final int OPEN = 1, TOUCH = 2, SCROLL = 3, KEY = 4, CLOSE = 5, RESIZE = 6, PING = 7, AUDIO_START = 8, AUDIO_STOP = 9, TEXT = 10;
+    static final int OPEN = 1, TOUCH = 2, SCROLL = 3, KEY = 4, CLOSE = 5, RESIZE = 6, PING = 7, AUDIO_START = 8, AUDIO_STOP = 9, TEXT = 10, LAUNCH = 11;
     static final Binder TOKEN = new Binder();
     private static volatile IBinder helper;
 
@@ -143,6 +143,23 @@ public final class Wm {
     public static void scroll(int display, float x, float y, float v) { send(SCROLL, display, 0, x, y, v); }
     public static void key(int display, int keycode) { send(KEY, display, keycode, 0, 0, 0); }
     public static void close(int display) { send(CLOSE, display, 0, 0, 0, 0); }
+
+    /** Starts an activity on a window's display (beside what already runs there). */
+    public static void launch(int display, String pkg, String activity) {
+        IBinder hb = helper;
+        if (hb == null) return;
+        Parcel d = Parcel.obtain();
+        try {
+            d.writeInt(display);
+            d.writeString(pkg);
+            d.writeString(activity);
+            hb.transact(LAUNCH, d, null, IBinder.FLAG_ONEWAY);
+        } catch (Exception e) {
+            Log.w("AstraVR", "launch failed", e);
+        } finally {
+            d.recycle();
+        }
+    }
 
     /** Types text into the app on `display`. */
     public static void text(int display, String s) {
