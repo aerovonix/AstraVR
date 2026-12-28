@@ -22,7 +22,10 @@ pub fn apply_defaults() {
         ("session_settings.video.foveated_encoding.enabled", json!(false)),
         // Game audio: AstraVR pushes its own mix (environment + captured app audio).
         ("session_settings.audio.game_audio.enabled", json!(true)),
-        ("session_settings.audio.microphone.enabled", json!(false)),
+        // The headset's mic, for voice typing on the VR keyboard. ALVR picks this up at
+        // connection time, so it stays on; AstraVR drops the audio unless voice typing is
+        // listening (see typing::Voice).
+        ("session_settings.audio.microphone.enabled", json!(true)),
     ];
     for (path, value) in values {
         let pair = PathValuePair { path: parse_path(path), value: value.clone() };
@@ -52,9 +55,10 @@ pub fn stream_summary() -> String {
     )
 }
 
-/// Imports `clients.txt` (lines of `name ip`) from the app's external files folder, for
-/// setting up headsets over adb. ALVR keeps the list from then on, so the file is renamed
-/// once read: a headset forgotten in the launcher must not come back on the next start.
+/// Imports `clients.txt` (lines of `name ip`, or `forget name`) from the app's external files
+/// folder, for setting up headsets over adb. ALVR keeps the list from then on, so the file is
+/// moved to `clients.imported.txt` once read: a headset forgotten in the launcher must not come
+/// back on the next start.
 pub fn load_manual_clients(dir: Option<&Path>) {
     let Some(dir) = dir else { return };
     let path = dir.join("clients.txt");
@@ -62,6 +66,12 @@ pub fn load_manual_clients(dir: Option<&Path>) {
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let mut parts = line.split_whitespace();
         let (Some(name), Some(ip)) = (parts.next(), parts.next()) else { continue };
+        // "forget <hostname>": drop a known headset.
+        if name == "forget" {
+            alvr_server_core::update_client(ip.to_string(), alvr_packets::ClientListAction::RemoveEntry);
+            info!("forgot headset {ip}");
+            continue;
+        }
         match ip.parse::<std::net::IpAddr>() {
             Ok(ip) => {
                 alvr_server_core::add_manual_client(name.to_string(), vec![ip]);
@@ -70,8 +80,15 @@ pub fn load_manual_clients(dir: Option<&Path>) {
             Err(_) => warn!("clients.txt: bad IP {ip:?}"),
         }
     }
-    if let Err(e) = std::fs::rename(&path, dir.join("clients.imported.txt")) {
-        warn!("could not rename clients.txt after import: {e}");
+    // Kept for reference, appended to what earlier imports left (never overwritten).
+    let done = dir.join("clients.imported.txt");
+    let mut all = std::fs::read_to_string(&done).unwrap_or_default();
+    if !all.is_empty() && !all.ends_with('\n') {
+        all.push('\n');
+    }
+    all.push_str(&text);
+    if let Err(e) = std::fs::write(&done, all).and_then(|()| std::fs::remove_file(&path)) {
+        warn!("could not move clients.txt to clients.imported.txt after import: {e}");
     }
 }
 
@@ -99,7 +116,7 @@ pub fn load_overrides(dir: Option<&Path>) {
 /// config files. They change the stream's shape, so they apply on the next connection.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct StreamPrefs {
-    /// Multiple of the headset's recommended per-eye resolution (0.5 to 1.5).
+    /// Multiple of the headset's recommended per-eye resolution (0.5 to 2.0).
     pub scale: f32,
     pub codec: Codec,
     pub bitrate_mbps: u32,
@@ -129,6 +146,14 @@ impl Codec {
             Codec::Av1 => "AV1",
         }
     }
+    /// The MediaCodec type the encoder is created for.
+    pub fn mime(self) -> &'static str {
+        match self {
+            Codec::H264 => "video/avc",
+            Codec::Hevc => "video/hevc",
+            Codec::Av1 => "video/av01",
+        }
+    }
     fn alvr(self) -> &'static str {
         match self {
             Codec::H264 => "H264",
@@ -143,9 +168,9 @@ impl Codec {
 
 impl Default for StreamPrefs {
     fn default() -> Self {
-        // H.264 decodes everywhere; 80% of the headset's own resolution keeps older
-        // decoders (e.g. a Quest 1 at 90 Hz) inside their pixel budget.
-        Self { scale: 0.8, codec: Codec::H264, bitrate_mbps: 50, fps: 90.0, tcp: true, stream_port: 9944, auto_trust: false }
+        // The headset's own recommended resolution, in H.264 (every headset decodes it); the
+        // Stream page raises or lowers it to suit the headset and the network.
+        Self { scale: 1.0, codec: Codec::H264, bitrate_mbps: 100, fps: 90.0, tcp: true, stream_port: 9944, auto_trust: false }
     }
 }
 
@@ -164,9 +189,9 @@ pub fn load_prefs(dir: Option<&Path>) -> StreamPrefs {
         None => d.codec,
     });
     StreamPrefs {
-        scale: v["scale"].as_f64().map_or(d.scale, |x| x as f32).clamp(0.5, 1.5),
+        scale: v["scale"].as_f64().map_or(d.scale, |x| x as f32).clamp(0.5, 2.0),
         codec,
-        bitrate_mbps: v["bitrate_mbps"].as_u64().map_or(d.bitrate_mbps, |x| x as u32).clamp(5, 300),
+        bitrate_mbps: v["bitrate_mbps"].as_u64().map_or(d.bitrate_mbps, |x| x as u32).clamp(5, 500),
         fps: v["fps"].as_f64().map_or(d.fps, |x| x as f32),
         tcp: v["tcp"].as_bool().unwrap_or(d.tcp),
         stream_port: v["stream_port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p >= 1024).unwrap_or(d.stream_port),

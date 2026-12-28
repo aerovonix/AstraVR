@@ -1,0 +1,15 @@
+[package]
+name = "astravr_mockhmd"
+version = "0.1.0"
+edition = "2021"
+description = "Headless mock headset for testing AstraVR without hardware: an ALVR client that sends scripted head and controller motion"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+alvr_client_core = { path = "../../third_party/ALVR/alvr/client_core" }
+alvr_common = { path = "../../third_party/ALVR/alvr/common" }
+alvr_packets = { path = "../../third_party/ALVR/alvr/packets" }
+env_logger = "=0.11.6"
