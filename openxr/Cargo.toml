@@ -1,6 +1,6 @@
 [package]
 name = "astravr_openxr"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "AstraVR's OpenXR runtime: loaded into OpenXR apps on the tablet, it sends their frames to AstraVR, which streams them to the headset"
 license = "MIT"

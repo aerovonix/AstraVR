@@ -1,7 +1,10 @@
 package dev.astravr.host;
 
+import android.Manifest;
+import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.media.AudioFormat;
 import android.os.Bundle;
 import android.os.Handler;
@@ -51,6 +54,19 @@ public final class Voice implements RecognitionListener {
             try {
                 stopNow();
                 EVENTS.clear();
+                // The recognizer checks AstraVR's microphone permission even though the audio is
+                // the headset's. Ask on this device's screen; the keyboard says so meanwhile.
+                if (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                    Log.i(TAG, "voice: asking for the microphone permission");
+                    readEnd = read;
+                    stopNow();
+                    if (ctx instanceof Activity) {
+                        ((Activity) ctx).requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, 1);
+                    }
+                    EVENTS.add("error\t" + SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS);
+                    EVENTS.add("end");
+                    return;
+                }
                 Context app = ctx.getApplicationContext();
                 // On-device when the phone has it (private, and it accepts an audio source);
                 // otherwise the default recognition service.

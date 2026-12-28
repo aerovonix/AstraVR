@@ -611,7 +611,8 @@ fn android_main(app: AndroidApp) {
 
             // Dev hook: a file "open.txt" in the app's external files dir, for testing over adb:
             // "package/activity" opens that app as if picked in the launcher; "menu" toggles
-            // the launcher; "shot" saves the headset's left eye to shot.png.
+            // the launcher; "shot" saves the headset's left eye to shot.png; "mic" presses
+            // the keyboard's voice typing key.
             if frames % 90 == 0 {
                 if let Some(dir) = external.as_deref() {
                     let f = dir.join("open.txt");
@@ -630,6 +631,10 @@ fn android_main(app: AndroidApp) {
                             if let Some(w) = &mut wins {
                                 let f = w.focused;
                                 w.show_keyboard(f.map(windows::KbTarget::Window));
+                            }
+                        } else if t.trim() == "mic" {
+                            if let Some(w) = &mut wins {
+                                w.debug_mic();
                             }
                         } else if let Some(text) = t.trim().strip_prefix("type:") {
                             if let Some(w) = &mut wins {

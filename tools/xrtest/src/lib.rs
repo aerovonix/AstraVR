@@ -9,7 +9,9 @@
 //! What it draws, so a frame grab shows whether layers land where they should:
 //! each eye is cleared to dark blue (left) or dark red (right), with a white square where a
 //! point fixed in the world, 2 m ahead of the starting position at eye height, appears;
-//! and a green translucent quad layer hangs 1 m ahead, slightly lower.
+//! a green translucent quad layer hangs 1 m ahead, slightly lower;
+//! and above it hangs an Android Surface panel (XR_KHR_android_surface_swapchain) drawn with a
+//! Canvas: red on top, yellow below, a white block in its top left corner.
 //!
 //! Logs go to logcat under "XrTest"; a line starting "XRTEST PASS" or "XRTEST FAIL" sums up.
 
@@ -369,6 +371,67 @@ impl Swapchain {
     }
 }
 
+/// A panel drawn with Android's Canvas, through `XR_KHR_android_surface_swapchain`.
+struct SurfacePanel {
+    handle: xr::Swapchain,
+    surface: jni::objects::GlobalRef,
+    width: i32,
+    height: i32,
+}
+
+impl SurfacePanel {
+    unsafe fn new(gipa: xr::pfn::GetInstanceProcAddr, vm: &JavaVM, instance: xr::Instance, session: xr::Session, width: i32, height: i32) -> Result<Self, String> {
+        let mut f = None;
+        xr_try!("gipa(xrCreateSwapchainAndroidSurfaceKHR)", gipa(instance, c"xrCreateSwapchainAndroidSurfaceKHR".as_ptr(), &mut f));
+        let create: unsafe extern "system" fn(xr::Session, *const xr::SwapchainCreateInfo, *mut xr::Swapchain, *mut jni::sys::jobject) -> xr::Result =
+            std::mem::transmute(f.ok_or("xrCreateSwapchainAndroidSurfaceKHR is null")?);
+        // The extension wants everything but the size and usage left at zero.
+        let info = xr::SwapchainCreateInfo {
+            ty: xr::StructureType::SWAPCHAIN_CREATE_INFO,
+            next: std::ptr::null(),
+            create_flags: xr::SwapchainCreateFlags::EMPTY,
+            usage_flags: xr::SwapchainUsageFlags::COLOR_ATTACHMENT | xr::SwapchainUsageFlags::SAMPLED,
+            format: 0,
+            sample_count: 0,
+            width: width as u32,
+            height: height as u32,
+            face_count: 0,
+            array_size: 0,
+            mip_count: 0,
+        };
+        let env = vm.attach_current_thread_permanently().map_err(|e| e.to_string())?;
+        let mut handle = xr::Swapchain::NULL;
+        let mut obj: jni::sys::jobject = std::ptr::null_mut();
+        xr_try!("xrCreateSwapchainAndroidSurfaceKHR", create(session, &info, &mut handle, &mut obj));
+        if obj.is_null() {
+            return Err("xrCreateSwapchainAndroidSurfaceKHR gave no Surface".into());
+        }
+        let surface = env.new_global_ref(JObject::from_raw(obj)).map_err(|e| e.to_string())?;
+        log::info!("surface swapchain {width}x{height}");
+        Ok(Self { handle, surface, width, height })
+    }
+
+    fn draw(&self, vm: &JavaVM) -> Result<(), String> {
+        let mut env = vm.attach_current_thread_permanently().map_err(|e| e.to_string())?;
+        let (w, h) = (self.width as f32, self.height as f32);
+        let r = env.with_local_frame(16, |env| -> jni::errors::Result<()> {
+            let canvas = env.call_method(&self.surface, "lockHardwareCanvas", "()Landroid/graphics/Canvas;", &[])?.l()?;
+            let paint = env.new_object("android/graphics/Paint", "()V", &[])?;
+            for (color, x1, y0, y1) in [(0xFFFF0000u32, w, 0.0, h / 2.0), (0xFFFFFF00, w, h / 2.0, h), (0xFFFFFFFF, w / 8.0, 0.0, h / 4.0)] {
+                env.call_method(&paint, "setColor", "(I)V", &[(color as i32).into()])?;
+                env.call_method(&canvas, "drawRect", "(FFFFLandroid/graphics/Paint;)V", &[0f32.into(), y0.into(), x1.into(), y1.into(), (&paint).into()])?;
+            }
+            env.call_method(&self.surface, "unlockCanvasAndPost", "(Landroid/graphics/Canvas;)V", &[(&canvas).into()])?;
+            Ok(())
+        });
+        r.map_err(|e| {
+            env.exception_describe().ok();
+            env.exception_clear().ok();
+            format!("drawing into the Surface: {e}")
+        })
+    }
+}
+
 fn quat_rotate(q: xr::Quaternionf, v: [f32; 3]) -> [f32; 3] {
     // v' = v + 2w(u x v) + 2 u x (u x v)
     let u = [q.x, q.y, q.z];
@@ -442,7 +505,7 @@ fn run(app: &AndroidApp) -> Result<String, String> {
             application_vm: vm_ptr,
             application_activity: activity_ptr,
         };
-        let exts = [c"XR_KHR_android_create_instance".as_ptr(), c"XR_KHR_opengl_es_enable".as_ptr()];
+        let exts = [c"XR_KHR_android_create_instance".as_ptr(), c"XR_KHR_opengl_es_enable".as_ptr(), c"XR_KHR_android_surface_swapchain".as_ptr()];
         let info = xr::InstanceCreateInfo {
             ty: xr::StructureType::INSTANCE_CREATE_INFO,
             next: &android as *const _ as *const c_void,
@@ -619,6 +682,8 @@ fn run(app: &AndroidApp) -> Result<String, String> {
         let eyes = [Swapchain::new(&f, session, 0x8C43, ew, eh)?, Swapchain::new(&f, session, 0x8C43, ew, eh)?];
         let quad = Swapchain::new(&f, session, 0x8058, 256, 128)?;
 
+        let panel = SurfacePanel::new(gipa, &vm, instance, session, 256, 128)?;
+
         // ---- frame loop
         let start = Instant::now();
         let mut running = false;
@@ -727,6 +792,7 @@ fn run(app: &AndroidApp) -> Result<String, String> {
             let mut layers: Vec<*const xr::CompositionLayerBaseHeader> = Vec::new();
             let mut proj_views = [std::mem::zeroed::<xr::CompositionLayerProjectionView>(); 2];
             let quad_layer;
+            let panel_layer;
             let proj;
             if fs.should_render.into() {
                 let vli = xr::ViewLocateInfo { ty: xr::StructureType::VIEW_LOCATE_INFO, next: std::ptr::null(), view_configuration_type: xr::ViewConfigurationType::PRIMARY_STEREO, display_time: t, space: local };
@@ -803,7 +869,22 @@ fn run(app: &AndroidApp) -> Result<String, String> {
                     pose: xr::Posef { orientation: xr::Quaternionf::IDENTITY, position: xr::Vector3f { x: 0.0, y: -0.3, z: -1.0 } },
                     size: xr::Extent2Df { width: 0.5, height: 0.25 },
                 };
+                // The panel is submitted before it is first drawn into: the runtime leaves it out
+                // until then. After that it is redrawn a few times a second, as a UI would be.
+                if rendered >= 10 && rendered % 10 == 0 {
+                    panel.draw(&vm)?;
+                }
+                panel_layer = xr::CompositionLayerQuad {
+                    sub_image: xr::SwapchainSubImage {
+                        swapchain: panel.handle,
+                        image_rect: xr::Rect2Di { offset: xr::Offset2Di { x: 0, y: 0 }, extent: xr::Extent2Di { width: panel.width, height: panel.height } },
+                        image_array_index: 0,
+                    },
+                    pose: xr::Posef { orientation: xr::Quaternionf::IDENTITY, position: xr::Vector3f { x: 0.0, y: 0.3, z: -1.0 } },
+                    ..quad_layer
+                };
                 layers.push(&proj as *const _ as *const xr::CompositionLayerBaseHeader);
+                layers.push(&panel_layer as *const _ as *const xr::CompositionLayerBaseHeader);
                 layers.push(&quad_layer as *const _ as *const xr::CompositionLayerBaseHeader);
                 rendered += 1;
             }

@@ -1,6 +1,6 @@
 [package]
 name = "astra_host"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "AstraVR: an ALVR-compatible VR streamer that runs on an Android tablet"
 license = "MIT"

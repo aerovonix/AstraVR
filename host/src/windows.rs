@@ -997,6 +997,15 @@ impl Windows {
         }
     }
 
+    /// Presses the keyboard's voice typing key, on a keyboard for the launcher if none is up
+    /// (testing over adb).
+    pub fn debug_mic(&mut self) {
+        if self.kb.is_none() {
+            self.show_keyboard(Some(KbTarget::Launcher));
+        }
+        self.press_key(KeyAction::Mic);
+    }
+
     pub fn keyboard_target(&self) -> Option<KbTarget> {
         self.kb.as_ref().map(|k| k.target)
     }
@@ -1153,14 +1162,14 @@ impl Windows {
                     kb.listening = false;
                     let msg = match code {
                         6 | 7 => "Didn't catch that",
-                        9 => "Voice typing needs the microphone permission",
+                        9 => "Allow the microphone on your tablet, then try again",
                         2 | 4 | 11 => "Speech service unreachable",
                         12 | 13 => "Language not supported",
                         _ => "Voice typing stopped",
                     };
                     log::info!("voice typing: recognizer error {code}");
                     kb.st.voice = VoiceUi::Note(msg.into());
-                    kb.note_until = Some(Instant::now() + Duration::from_secs(3));
+                    kb.note_until = Some(Instant::now() + Duration::from_secs(if code == 9 { 6 } else { 3 }));
                 }
                 VoiceEvent::End => {
                     kb.listening = false;
