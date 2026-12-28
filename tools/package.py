@@ -132,8 +132,19 @@ MANIFEST = '''<?xml version="1.0" encoding="utf-8"?>
 '''
 
 
+def rust_flags():
+    """Compiler flags that keep this computer's folders (so, its user's name) out of the APK:
+    Rust puts the source path in every panic message."""
+    cargo_home = os.environ.get('CARGO_HOME') or os.path.join(os.path.expanduser('~'), '.cargo')
+    remap = [(cargo_home, 'cargo'), (ROOT, 'astravr')]
+    flags = os.environ.get('RUSTFLAGS', '').split() + [f'--remap-path-prefix={path}={name}' for path, name in remap]
+    # Separated by 0x1f rather than spaces, which these paths may contain.
+    return '\x1f'.join(flags)
+
+
 def build():
-    env = dict(os.environ, ANDROID_NDK_HOME=short(NDK_DIR), CARGO_TARGET_DIR=TARGET, EGL_NO_PKG_CONFIG='1')
+    env = dict(os.environ, ANDROID_NDK_HOME=short(NDK_DIR), CARGO_TARGET_DIR=TARGET, EGL_NO_PKG_CONFIG='1',
+               CARGO_ENCODED_RUSTFLAGS=rust_flags())
     for abi in ABIS:
         print(f'cargo ndk build (release, {abi})...')
         run('cargo', 'ndk', '-t', abi, '--platform', '31', 'build', '--release',
