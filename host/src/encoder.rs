@@ -37,6 +37,8 @@ pub struct Stream {
     surface: egl::Surface,
     target: EyeTarget,
     running: Arc<AtomicBool>,
+    /// Set by the drain thread when the codec stops answering (its media process died).
+    failed: Arc<AtomicBool>,
     drain: Option<JoinHandle<()>>,
     /// Encoder timestamps are microseconds; the client needs the exact nanosecond value back.
     pending: Arc<Mutex<VecDeque<Duration>>>,
@@ -125,22 +127,32 @@ impl Stream {
 
         let codec = Arc::new(SharedCodec(codec));
         let running = Arc::new(AtomicBool::new(true));
+        let failed = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(Mutex::new(VecDeque::new()));
         let drain = {
-            let (codec, running, pending, core) =
-                (Arc::clone(&codec), Arc::clone(&running), Arc::clone(&pending), Arc::clone(core));
+            let (codec, running, failed, pending, core) =
+                (Arc::clone(&codec), Arc::clone(&running), Arc::clone(&failed), Arc::clone(&pending), Arc::clone(core));
             thread::Builder::new()
                 .name("encoder-drain".into())
-                .spawn(move || drain_loop(&codec.0, &running, &pending, &core, codec_type))?
+                .spawn(move || {
+                    drain_loop(&codec.0, &running, &pending, &core, codec_type);
+                    failed.store(running.load(Ordering::SeqCst), Ordering::SeqCst);
+                })?
         };
 
         Ok(Self {
-            codec, surface, target, running, drain: Some(drain), pending, bitrate_bps,
+            codec, surface, target, running, failed, drain: Some(drain), pending, bitrate_bps,
             frame_interval: Duration::from_secs_f32(1.0 / fps),
             encoder_name,
             skipped: 0,
             width, height, last_pts_us: -1,
         })
+    }
+
+    /// The codec has died (for example its media process crashed): stop this stream and
+    /// start a new one.
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
     }
 
     pub fn eye_target(&self) -> &EyeTarget {
@@ -220,8 +232,15 @@ fn drain_loop(
     core: &ServerCoreContext,
     codec_type: CodecType,
 ) {
+    // A codec whose media process has died fails every call from then on; a lone error is
+    // retried, a run of them ends the loop (and the caller rebuilds the encoder).
+    let mut errors = 0;
     while running.load(Ordering::SeqCst) {
-        match codec.dequeue_output_buffer(Duration::from_millis(10)) {
+        let r = codec.dequeue_output_buffer(Duration::from_millis(10));
+        if r.is_ok() {
+            errors = 0;
+        }
+        match r {
             Ok(DequeuedOutputBufferInfoResult::Buffer(buf)) => {
                 let info = *buf.info();
                 let (off, size) = (info.offset() as usize, info.size() as usize);
@@ -251,7 +270,14 @@ fn drain_loop(
             }
             Ok(_) => {} // try again later / format or buffers changed
             Err(e) => {
-                warn!("dequeue_output_buffer: {e}");
+                errors += 1;
+                if errors == 1 || errors == 20 {
+                    warn!("dequeue_output_buffer: {e}");
+                }
+                if errors >= 20 {
+                    warn!("the encoder stopped working; it will be restarted");
+                    return;
+                }
                 thread::sleep(Duration::from_millis(5));
             }
         }

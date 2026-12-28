@@ -67,6 +67,8 @@ MANIFEST = '''<?xml version="1.0" encoding="utf-8"?>
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Voice typing: the speech recognizer checks it, though the audio is the headset's. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <!-- Shizuku: starting the window helper without a computer. -->
@@ -77,9 +79,14 @@ MANIFEST = '''<?xml version="1.0" encoding="utf-8"?>
         <intent><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent>
         <intent><action android:name="android.intent.action.MAIN" /><category android:name="com.google.intent.category.CARDBOARD" /></intent>
         <intent><action android:name="android.intent.action.MAIN" /><category android:name="com.google.intent.category.DAYDREAM" /></intent>
+        <!-- OpenXR apps, including ones with no launcher entry (DroidDeck's SteamVR view). -->
+        <intent><action android:name="android.intent.action.MAIN" /><category android:name="org.khronos.openxr.intent.category.IMMERSIVE_HMD" /></intent>
+        <intent><action android:name="com.droiddeck.launcher.XR" /></intent>
+        <!-- Voice typing: speech recognition services. -->
+        <intent><action android:name="android.speech.RecognitionService" /></intent>
     </queries>
     <uses-feature android:glEsVersion="0x00030002" android:required="true" />
-    <application android:label="@string/app_name" android:description="@string/app_description"
+    <application android:name="dev.astravr.guest.GuestApp" android:label="@string/app_name" android:description="@string/app_description"
         android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:hasCode="true" android:allowBackup="false"
         android:appCategory="game" android:isGame="true"
         android:extractNativeLibs="true" android:usesCleartextTraffic="true">
@@ -93,10 +100,27 @@ MANIFEST = '''<?xml version="1.0" encoding="utf-8"?>
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Imported Quest apps run in the :guest process (dev.astravr.guest.Container).
+             GuestActivity stands in for the app's main activity, which replaces it at launch. -->
+        <activity android:name="dev.astravr.guest.GuestActivity" android:process=":guest" android:exported="false"
+            android:taskAffinity="dev.astravr.host.guest" android:launchMode="singleTask"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" android:screenOrientation="sensorLandscape"
+            android:hardwareAccelerated="true" android:resizeableActivity="false"
+            android:configChanges="mcc|mnc|locale|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|fontScale|layoutDirection|density" />
+        <!-- Settings > Restart AstraVR: ends the other processes and starts AstraVR again. -->
+        <activity android:name="dev.astravr.host.Restarter" android:process=":restart" android:exported="false"
+            android:excludeFromRecents="true" android:noHistory="true" android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+        <activity android:name="dev.astravr.guest.GuestLaunch" android:exported="true" android:excludeFromRecents="true"
+            android:noHistory="true" android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <service android:name="dev.astravr.host.StreamService" android:exported="false"
             android:foregroundServiceType="connectedDevice" />
         <!-- The window helper (adb shell user) connects here; WmProvider only accepts the shell uid. -->
         <provider android:name="dev.astravr.host.WmProvider" android:authorities="dev.astravr.host.wm"
+            android:exported="true" />
+        <!-- AstraVR is the tablet's OpenXR runtime: the Khronos loader in an OpenXR app asks
+             this broker for the active runtime, and the runtime library connects back here. -->
+        <provider android:name="dev.astravr.host.XrBroker"
+            android:authorities="org.khronos.openxr.runtime_broker;dev.astravr.host.xr"
             android:exported="true" />
         <!-- Shizuku hands its binder to AstraVR through this provider. -->
         <provider android:name="rikka.shizuku.ShizukuProvider" android:authorities="dev.astravr.host.shizuku"
@@ -114,6 +138,15 @@ def build():
         print(f'cargo ndk build (release, {abi})...')
         run('cargo', 'ndk', '-t', abi, '--platform', '31', 'build', '--release',
             cwd=os.path.join(ROOT, 'host'), env=env)
+        # The OpenXR runtime is loaded into OpenXR apps, so it comes in every ABI AstraVR
+        # ships (an x86_64 emulator app loads the x86_64 one).
+        print(f'cargo ndk build (release, OpenXR runtime, {abi})...')
+        run('cargo', 'ndk', '-t', abi, '--platform', '31', 'build', '--release',
+            cwd=os.path.join(ROOT, 'openxr'), env=env)
+    # The guest runtime runs imported Quest apps, which are arm64 only.
+    print('cargo ndk build (release, guest runtime)...')
+    run('cargo', 'ndk', '-t', 'arm64-v8a', '--platform', '31', 'build', '--release',
+        cwd=os.path.join(ROOT, 'runtime'), env=env)
 
 
 def ensure_keystore():
@@ -207,6 +240,12 @@ def package():
                 stripped = os.path.join(work, f'libastra_host_{abi}.so')
                 run(strip, '--strip-debug', '-o', stripped, so)
                 z.write(stripped, f'lib/{abi}/libastra_host.so')
+                xr = os.path.join(work, f'libastravr_openxr_{abi}.so')
+                run(strip, '--strip-debug', '-o', xr, os.path.join(TARGET, triple, 'release', 'libastravr_openxr.so'))
+                z.write(xr, f'lib/{abi}/libastravr_openxr.so')
+            runtime = os.path.join(work, 'libastravr_runtime.so')
+            run(strip, '--strip-debug', '-o', runtime, os.path.join(TARGET, 'aarch64-linux-android', 'release', 'libastravr_runtime.so'))
+            z.write(runtime, 'lib/arm64-v8a/libastravr_runtime.so')
 
         aligned = os.path.join(work, 'aligned.apk')
         run(os.path.join(BT, 'zipalign.exe'), '-f', '-P', '16', '4', raw, aligned)

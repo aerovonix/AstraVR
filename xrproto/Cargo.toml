@@ -1,0 +1,12 @@
+[package]
+name = "astravr_xrproto"
+version = "0.1.0"
+edition = "2021"
+description = "Wire format between AstraVR's OpenXR runtime (inside an app) and AstraVR itself"
+license = "MIT"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+libc = "0.2"

@@ -1,0 +1,25 @@
+[package]
+name = "astravr_runtime"
+version = "0.1.0"
+edition = "2021"
+description = "AstraVR guest runtime: loaded into the process of an imported Quest app, it answers the app's VR API calls"
+license = "MIT"
+
+# Standalone crate: built separately from host/ and loaded only in the guest process.
+[workspace]
+
+[lib]
+name = "astravr_runtime"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+jni = "=0.21.1"
+android_logger = "=0.14.1"
+log = "0.4"
+libc = "0.2"
+
+[profile.release]
+debug = 1
+lto = "thin"
+panic = "abort"

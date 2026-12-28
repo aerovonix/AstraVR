@@ -21,11 +21,13 @@ use std::{
 
 /// Logical size of the panel in egui points (the main card plus the window bar under it),
 /// and the render scale (texture px per point).
-pub const SIZE: Vec2 = vec2(1000.0, 692.0);
+pub const SIZE: Vec2 = vec2(1000.0, 772.0);
 const CARD_H: f32 = 620.0;
 /// The window bar under the card: back, grab handle, close.
-const BAR: Rect = Rect { min: pos2(310.0, 636.0), max: pos2(690.0, 688.0) };
-const HANDLE: Rect = Rect { min: pos2(386.0, 636.0), max: pos2(614.0, 688.0) };
+/// The dock of open windows, floating between the card and its bar.
+const DOCK: Rect = Rect { min: pos2(0.0, 634.0), max: pos2(1000.0, 704.0) };
+const BAR: Rect = Rect { min: pos2(310.0, 716.0), max: pos2(690.0, 768.0) };
+const HANDLE: Rect = Rect { min: pos2(386.0, 716.0), max: pos2(614.0, 768.0) };
 pub const PPP: f32 = 1.6;
 pub const TEX_W: u32 = (SIZE.x * PPP) as u32;
 pub const TEX_H: u32 = (SIZE.y * PPP) as u32;
@@ -120,7 +122,10 @@ pub struct Status {
 pub struct WindowInfo {
     pub id: u32,
     pub label: String,
+    pub package: String,
     pub minimized: bool,
+    /// The one typed into and acted on last.
+    pub focused: bool,
 }
 
 /// What the launcher asks the main loop to do.
@@ -135,7 +140,11 @@ pub enum Command {
     SavePrefs(StreamPrefs),
     Headset(HeadsetAction),
     FocusWindow(u32),
+    MinimizeWindow(u32),
+    CloseWindow(u32),
     TestHaptics,
+    /// Restart AstraVR (Settings).
+    Restart,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -240,6 +249,8 @@ pub struct Launcher {
     lib_tab: LibTab,
     apps: SharedApps,
     icons: HashMap<String, TextureHandle>,
+    /// The app list generation the icons are for.
+    icons_generation: u64,
     thumb: Option<TextureId>,
     pointer: Option<Pos2>,
     /// Low-pass filtered laser position (hand tremor is several points at 2 m).
@@ -293,6 +304,7 @@ impl Launcher {
             lib_tab: LibTab::All,
             apps,
             icons: HashMap::new(),
+            icons_generation: 0,
             thumb,
             pointer: None,
             smoothed: None,
@@ -486,7 +498,7 @@ impl Launcher {
     }
 
     fn icons_pending(&self) -> bool {
-        self.icons.is_empty() && self.apps.lock().unwrap().as_ref().is_some_and(|a| !a.is_empty())
+        crate::android::APPS_GENERATION.load(std::sync::atomic::Ordering::Relaxed) != self.icons_generation
     }
 
     fn toast(&mut self, msg: impl Into<String>) {
@@ -518,6 +530,7 @@ impl Launcher {
         if self.keypad.is_some() {
             self.keypad(ui, content);
         }
+        self.dock(ui, st);
 
         if let Some((msg, at)) = &self.toast {
             let age = at.elapsed().as_secs_f32();
@@ -536,6 +549,68 @@ impl Launcher {
     }
 
     /// Back · grab handle · close, floating under the card like a desktop window's bar.
+    /// Every open window, under the card on every page: tap one to bring it in front of you
+    /// (a put-away one comes back), tap the one in front to put it away, × closes it.
+    fn dock(&mut self, ui: &mut Ui, st: &Status) {
+        if st.windows.is_empty() {
+            return;
+        }
+        let (item, gap, pad) = (60.0, 6.0, 7.0);
+        let n = st.windows.len().min(12);
+        let width = n as f32 * item + (n - 1) as f32 * gap + 2.0 * pad;
+        let strip = Rect::from_center_size(pos2(SIZE.x / 2.0, DOCK.center().y), vec2(width, item + 2.0 * pad));
+        let p = ui.painter().clone();
+        p.rect(strip, 22.0, CARD, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+        let mut label: Option<(Rect, &str)> = None;
+        for (i, w) in st.windows.iter().take(n).enumerate() {
+            let r = Rect::from_min_size(pos2(strip.min.x + pad + i as f32 * (item + gap), strip.min.y + pad), vec2(item, item));
+            let resp = ui.interact(r, egui::Id::new(("dock", w.id)), Sense::click());
+            let x_rect = Rect::from_center_size(r.right_top() + vec2(-9.0, 9.0), vec2(20.0, 20.0));
+            let x_resp = ui.interact(x_rect, egui::Id::new(("dock-x", w.id)), Sense::click());
+            let hovered = resp.hovered() || x_resp.hovered();
+            let h = ui.ctx().animate_bool_with_time(resp.id, hovered, 0.12);
+            if h > 0.0 {
+                p.rect_filled(r, 16.0, CARD_HI.gamma_multiply(h));
+            }
+            // Put away: faded. In front and acted on: an accent bar under it.
+            let fade = if w.minimized { 0.4 } else { 1.0 };
+            let icon = Rect::from_center_size(r.center() - vec2(0.0, 3.0), vec2(40.0, 40.0) * (1.0 + 0.05 * h));
+            if let Some(t) = self.icons.get(&w.package) {
+                egui::Image::new((t.id(), icon.size())).tint(Color32::WHITE.gamma_multiply(fade)).paint_at(ui, icon);
+            } else {
+                p.circle_filled(icon.center(), 19.0, ACCENT.gamma_multiply(0.5 * fade));
+                let initial: String = w.label.chars().take(1).collect();
+                p.text(icon.center(), Align2::CENTER_CENTER, initial, FontId::new(20.0, bold()), TEXT.gamma_multiply(fade));
+            }
+            let mark = pos2(r.center().x, r.max.y - 5.0);
+            if w.focused && !w.minimized {
+                p.rect_filled(Rect::from_center_size(mark, vec2(18.0, 3.0)), 1.5, ACCENT);
+            } else if !w.minimized {
+                p.circle_filled(mark, 2.0, DIM);
+            }
+            if hovered {
+                let xh = ui.ctx().animate_bool_with_time(x_resp.id, x_resp.hovered(), 0.1);
+                p.circle_filled(x_rect.center(), 9.0, mix(CARD_HI, RED, 0.4 + 0.6 * xh));
+                let m = x_rect.center();
+                p.line_segment([m + vec2(-3.5, -3.5), m + vec2(3.5, 3.5)], Stroke::new(1.8, TEXT));
+                p.line_segment([m + vec2(-3.5, 3.5), m + vec2(3.5, -3.5)], Stroke::new(1.8, TEXT));
+                label = Some((r, &w.label));
+            }
+            if x_resp.clicked() {
+                self.commands.push(Command::CloseWindow(w.id));
+            } else if resp.clicked() {
+                self.commands.push(if w.focused && !w.minimized { Command::MinimizeWindow(w.id) } else { Command::FocusWindow(w.id) });
+            }
+        }
+        // The hovered window's name, above it.
+        if let Some((r, text)) = label {
+            let g = p.layout_job(truncated(text, FontId::proportional(15.0), TEXT, 260.0));
+            let tip = Rect::from_center_size(pos2(r.center().x, strip.min.y - 20.0), g.size() + vec2(22.0, 12.0));
+            p.rect(tip, 12.0, Color32::from_rgb(34, 30, 92).gamma_multiply(0.97), Stroke::new(1.0, BORDER), StrokeKind::Inside);
+            p.galley(tip.center() - g.size() / 2.0, g, TEXT);
+        }
+    }
+
     fn window_bar(&mut self, ui: &mut Ui) {
         let p = ui.painter().clone();
         p.rect(BAR, 26.0, CARD, Stroke::new(1.0, BORDER), StrokeKind::Inside);
@@ -708,25 +783,11 @@ impl Launcher {
         let shelf = Rect::from_min_max(pos2(r.min.x, row.max.y + 20.0), r.max);
         let p = ui.painter();
         p.text(shelf.min, Align2::LEFT_TOP, if self.wm_ready { "Open in VR" } else { "On this tablet" }, FontId::new(19.0, bold()), TEXT);
-        // Open VR windows: tap one to bring it in front of you (minimized ones come back).
-        let mut x = shelf.max.x;
-        for w in st.windows.iter().rev().take(4) {
-            let label = if w.label.chars().count() > 16 { format!("{}…", w.label.chars().take(15).collect::<String>()) } else { w.label.clone() };
-            let width = 30.0 + label.chars().count() as f32 * 8.4;
-            x -= width;
-            let rect = Rect::from_min_size(pos2(x, shelf.min.y - 6.0), vec2(width, 32.0));
-            if pill(ui, rect, &label, !w.minimized).clicked() {
-                self.commands.push(Command::FocusWindow(w.id));
-            }
-            x -= 8.0;
-        }
-        if !st.windows.is_empty() {
-            ui.painter().text(pos2(x - 4.0, shelf.min.y + 10.0), Align2::RIGHT_CENTER, "Windows", FontId::proportional(14.0), DIM);
-        }
         let apps: Vec<_> = self.apps.lock().unwrap().clone().unwrap_or_default();
         let size = 86.0;
         let gap = (shelf.width() - size * 8.0) / 7.0;
         let y0 = shelf.min.y + 34.0;
+        let apps: Vec<_> = apps.into_iter().filter(|a| a.launcher).collect();
         let shown: Vec<_> = apps.iter().filter(|a| a.is_game).chain(apps.iter().filter(|a| !a.is_game)).take(7).collect();
         for (i, a) in shown.iter().enumerate() {
             let t = Rect::from_min_size(pos2(shelf.min.x + i as f32 * (size + gap), y0), vec2(size, size));
@@ -790,11 +851,34 @@ impl Launcher {
             }
             entries.push(Entry { title: "Cardboard in VR".into(), kind: "Cardboard", note: "Planned", art: Art::Icon(Icon::Cardboard), action: None });
         }
+        // OpenXR apps run through AstraVR's OpenXR runtime. They are started on a window
+        // helper display, so they need the helper.
+        let xr_note = if self.wm_ready { "Opens in VR" } else { "Needs the window helper" };
+        let openxr: Vec<_> = self.apps.lock().unwrap().iter().flatten().filter(|a| a.openxr).cloned().collect();
+        let launch = |a: &crate::android::AppInfo, label: &str| Command::LaunchApp { package: a.package.clone(), activity: a.activity.clone(), label: label.into() };
         if show(LibTab::Vr) {
-            entries.push(Entry { title: "OpenXR apps".into(), kind: "VR", note: "Planned", art: Art::Icon(Icon::Headset), action: None });
+            let mut any = false;
+            for a in openxr.iter().filter(|a| !a.is_droiddeck()) {
+                any = true;
+                entries.push(Entry { title: a.label.clone(), kind: "OpenXR", note: xr_note, art: Art::App(a.package.clone()), action: Some(launch(a, &a.label)) });
+            }
+            if !any {
+                entries.push(Entry { title: "OpenXR apps".into(), kind: "VR", note: "None installed", art: Art::Icon(Icon::Headset), action: None });
+            }
         }
         if show(LibTab::Pc) {
-            entries.push(Entry { title: "DroidDeck".into(), kind: "PC games", note: "Planned", art: Art::Icon(Icon::Library), action: None });
+            // DroidDeck runs Steam on the tablet; its SteamVR view comes through AstraVR's
+            // OpenXR runtime once Steam is running there.
+            match openxr.iter().find(|a| a.is_droiddeck()) {
+                Some(a) => entries.push(Entry {
+                    title: "SteamVR".into(),
+                    kind: "PC games · start Steam in DroidDeck first",
+                    note: xr_note,
+                    art: Art::App(a.package.clone()),
+                    action: Some(launch(a, "SteamVR")),
+                }),
+                None => entries.push(Entry { title: "SteamVR".into(), kind: "PC games · needs DroidDeck", note: "Not installed", art: Art::Icon(Icon::Library), action: None }),
+            }
         }
 
         let area = Rect::from_min_max(pos2(r.min.x, r.min.y + 54.0), r.max);
@@ -854,7 +938,7 @@ impl Launcher {
 
     fn apps_page(&mut self, ui: &mut Ui) {
         let r = ui.max_rect();
-        let apps: Vec<_> = self.apps.lock().unwrap().clone().unwrap_or_default();
+        let apps: Vec<_> = self.apps.lock().unwrap().clone().unwrap_or_default().into_iter().filter(|a| a.launcher).collect();
         let count = |f: &dyn Fn(&crate::android::AppInfo) -> bool| apps.iter().filter(|a| f(a)).count();
         let tabs = [
             (AppTab::All, format!("All  {}", apps.len())),
@@ -1357,21 +1441,30 @@ impl Launcher {
                 let job = truncated(v, FontId::proportional(16.5), TEXT, r.width());
                 p.galley(pos2(r.min.x, y + 10.0), p.layout_job(job), TEXT);
             }
+            let restart = Rect::from_min_size(pos2(r.min.x, r.max.y - 44.0), vec2(r.width(), 44.0));
+            if pill(ui, restart, "Restart AstraVR", false).clicked() {
+                self.toast("Restarting…");
+                self.commands.push(Command::Restart);
+            }
         });
     }
 
     // ------------------------------------------------------------ app helpers
 
+    /// Icon textures for the current app list, reloaded when the list changes.
     fn load_icons(&mut self, ctx: &egui::Context) {
-        if !self.icons.is_empty() {
+        let generation = crate::android::APPS_GENERATION.load(std::sync::atomic::Ordering::Relaxed);
+        if generation == self.icons_generation {
             return;
         }
         let guard = self.apps.lock().unwrap();
         let Some(apps) = guard.as_ref() else { return };
+        self.icons.clear();
         for a in apps {
             let img = egui::ColorImage::from_rgba_unmultiplied([crate::android::ICON_PX; 2], &a.icon);
             self.icons.insert(a.package.clone(), ctx.load_texture(format!("icon:{}", a.package), img, TextureOptions::LINEAR));
         }
+        self.icons_generation = generation;
     }
 
     fn app_icon_tile(&self, ui: &mut Ui, rect: Rect, a: &crate::android::AppInfo, with_label: bool) -> Response {
@@ -1510,8 +1603,9 @@ pub fn paint_bar(ctx: &egui::Context, label: &str, hover: Option<BarPart>, grabb
 
 // ---------------------------------------------------------------- VR keyboard
 
-/// Keyboard panel size in points.
-pub const KB: Vec2 = vec2(1100.0, 400.0);
+/// Keyboard panel size in points: a strip (voice, suggestions, move grip) over four rows.
+pub const KB: Vec2 = vec2(1100.0, 470.0);
+const KB_STRIP: f32 = 66.0;
 pub const KB_TEX_W: u32 = (KB.x * PPP) as u32;
 pub const KB_TEX_H: u32 = (KB.y * PPP) as u32;
 
@@ -1527,9 +1621,26 @@ pub enum KeyAction {
     Left,
     Right,
     Hide,
+    /// Voice typing on / off.
+    Mic,
+    /// A slot of the suggestion strip.
+    Suggest(usize),
+    /// The grip: drags the keyboard (not a key press).
+    Move,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Debug)]
+/// What the strip's middle shows while voice typing is involved.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub enum VoiceUi {
+    #[default]
+    Off,
+    /// Listening; what has been heard so far.
+    Listening(String),
+    /// A short message (nothing heard, no recognizer, ...).
+    Note(String),
+}
+
+#[derive(Clone, Default, PartialEq, Debug)]
 pub struct KeyboardState {
     pub symbols: bool,
     pub shift: bool,
@@ -1537,6 +1648,12 @@ pub struct KeyboardState {
     pub hover: Option<usize>,
     /// Briefly lit after a press.
     pub flash: Option<usize>,
+    /// Suggestion slots, left to right: the word as typed, the best fix, another.
+    pub suggestions: [Option<String>; 3],
+    /// The slot that space would put in (autocorrect), drawn emphasised.
+    pub autocorrect: Option<usize>,
+    pub voice: VoiceUi,
+    pub dragging: bool,
 }
 
 pub struct Key {
@@ -1544,16 +1661,35 @@ pub struct Key {
     pub action: KeyAction,
 }
 
+/// The middle of the strip, where suggestions and voice text go.
+fn strip_middle() -> Rect {
+    let unit = (KB.x - 24.0) / 11.0;
+    Rect::from_min_max(pos2(12.0 + unit + 8.0, 12.0), pos2(KB.x - 12.0 - unit - 8.0, 12.0 + KB_STRIP)).shrink2(vec2(0.0, 4.0))
+}
+
 /// The keys for the current mode, in panel points.
 pub fn keyboard_keys(st: &KeyboardState) -> Vec<Key> {
     let unit = (KB.x - 24.0) / 11.0;
-    let row_h = (KB.y - 24.0) / 4.0;
+    let row_h = (KB.y - 24.0 - KB_STRIP) / 4.0;
     let mut keys = Vec::new();
+    // The strip: voice at the left, the grip at the right, suggestions between.
+    keys.push(Key { rect: Rect::from_min_size(pos2(12.0, 12.0), vec2(unit, KB_STRIP)).shrink(4.0), action: KeyAction::Mic });
+    keys.push(Key { rect: Rect::from_min_size(pos2(KB.x - 12.0 - unit, 12.0), vec2(unit, KB_STRIP)).shrink(4.0), action: KeyAction::Move });
+    if st.voice == VoiceUi::Off {
+        let mid = strip_middle();
+        let w = mid.width() / 3.0;
+        for (i, s) in st.suggestions.iter().enumerate() {
+            if s.is_some() {
+                let rect = Rect::from_min_size(pos2(mid.min.x + i as f32 * w, mid.min.y), vec2(w, mid.height())).shrink2(vec2(3.0, 0.0));
+                keys.push(Key { rect, action: KeyAction::Suggest(i) });
+            }
+        }
+    }
     let mut row = |r: usize, items: &[(f32, KeyAction)]| {
         let mut x = 12.0;
         for (w, a) in items {
             if !matches!(a, KeyAction::Char('\0')) {
-                let rect = Rect::from_min_size(pos2(x, 12.0 + r as f32 * row_h), vec2(w * unit, row_h)).shrink(4.0);
+                let rect = Rect::from_min_size(pos2(x, 12.0 + KB_STRIP + r as f32 * row_h), vec2(w * unit, row_h)).shrink(4.0);
                 keys.push(Key { rect, action: *a });
             }
             x += w * unit;
@@ -1599,7 +1735,64 @@ pub fn paint_keyboard(ctx: &egui::Context, st: &KeyboardState) -> PanelOutput {
     let full = ctx.run_ui(raw, |ui| {
         let p = ui.painter();
         p.rect(Rect::from_min_size(Pos2::ZERO, KB).shrink(2.0), 30.0, CARD, Stroke::new(1.0, BORDER), StrokeKind::Inside);
+        // The strip's middle: voice text, or the separators between suggestion slots.
+        let mid = strip_middle();
+        match &st.voice {
+            VoiceUi::Off => {
+                let w = mid.width() / 3.0;
+                for i in 1..3 {
+                    let x = mid.min.x + i as f32 * w;
+                    p.line_segment([pos2(x, mid.min.y + 14.0), pos2(x, mid.max.y - 14.0)], Stroke::new(1.0, BORDER));
+                }
+            }
+            VoiceUi::Listening(heard) => {
+                let (text, col) = if heard.is_empty() { ("Listening…", DIM) } else { (heard.as_str(), TEXT) };
+                let galley = p.layout_no_wrap(text.to_string(), FontId::proportional(24.0), col);
+                // Keep the end of a long utterance in view.
+                let x = if galley.size().x > mid.width() - 24.0 { mid.max.x - 12.0 - galley.size().x } else { mid.center().x - galley.size().x / 2.0 };
+                p.with_clip_rect(mid).galley(pos2(x, mid.center().y - galley.size().y / 2.0), galley, col);
+            }
+            VoiceUi::Note(n) => {
+                p.text(mid.center(), Align2::CENTER_CENTER, n, FontId::proportional(21.0), DIM);
+            }
+        }
         for (i, k) in keyboard_keys(st).iter().enumerate() {
+            match k.action {
+                KeyAction::Suggest(slot) => {
+                    let text = st.suggestions[slot].as_deref().unwrap_or("");
+                    let hot = st.autocorrect == Some(slot);
+                    if st.hover == Some(i) || st.flash == Some(i) {
+                        p.rect_filled(k.rect, 12.0, if st.flash == Some(i) { ACCENT } else { CARD_HI });
+                    }
+                    let font = if hot { FontId::new(25.0, bold()) } else { FontId::proportional(24.0) };
+                    let col = if slot == 0 { DIM } else if hot { SKY } else { TEXT };
+                    p.with_clip_rect(k.rect).text(k.rect.center(), Align2::CENTER_CENTER, text, font, col);
+                    continue;
+                }
+                KeyAction::Mic => {
+                    let on = matches!(st.voice, VoiceUi::Listening(_));
+                    let fill = if on { ACCENT } else if st.hover == Some(i) { CARD_HI } else { mix(CARD, BG, 0.5) };
+                    p.rect_filled(k.rect, 14.0, fill);
+                    let c = k.rect.center();
+                    let s = Stroke::new(2.6, if on { TEXT } else { DIM });
+                    p.rect_stroke(Rect::from_center_size(c + vec2(0.0, -6.0), vec2(14.0, 24.0)), 7.0, s, StrokeKind::Middle);
+                    p.add(Shape::line(vec![c + vec2(-11.0, -2.0), c + vec2(-11.0, 3.0), c + vec2(-6.0, 10.0), c + vec2(0.0, 12.0), c + vec2(6.0, 10.0), c + vec2(11.0, 3.0), c + vec2(11.0, -2.0)], s));
+                    p.line_segment([c + vec2(0.0, 12.0), c + vec2(0.0, 18.0)], s);
+                    continue;
+                }
+                KeyAction::Move => {
+                    let fill = if st.dragging { ACCENT } else if st.hover == Some(i) { CARD_HI } else { mix(CARD, BG, 0.5) };
+                    p.rect_filled(k.rect, 14.0, fill);
+                    let c = k.rect.center();
+                    for dx in [-7.0, 7.0] {
+                        for dy in [-10.0, 0.0, 10.0] {
+                            p.circle_filled(c + vec2(dx, dy), 3.2, if st.dragging { TEXT } else { DIM });
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
             let special = !matches!(k.action, KeyAction::Char(_) | KeyAction::Space);
             let lit = st.flash == Some(i);
             let fill = if lit {
@@ -1653,6 +1846,7 @@ pub fn paint_keyboard(ctx: &egui::Context, st: &KeyboardState) -> PanelOutput {
                     p.rect_stroke(Rect::from_center_size(c + vec2(0.0, -5.0), vec2(34.0, 20.0)), 4.0, s, StrokeKind::Middle);
                     p.add(Shape::line(vec![c + vec2(-7.0, 11.0), c + vec2(0.0, 17.0), c + vec2(7.0, 11.0)], s));
                 }
+                KeyAction::Mic | KeyAction::Move | KeyAction::Suggest(_) => {}
             }
         }
     });
